@@ -4,8 +4,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import AwareDatetime
 from sqlalchemy.orm import Session
 
+from backend.app.api.v1.auth import get_current_principal, require_owner_mutation_principal
 from backend.app.database import get_db
 from backend.app.schemas.sales import SaleCreate, SaleListResponse, SaleResponse
+from backend.app.services.authentication import AuthenticatedPrincipal
 from backend.app.services.inventory import (
     InsufficientStockError,
     InventoryBusyError,
@@ -26,7 +28,11 @@ def _raise_sale_conflict() -> None:
 
 
 @router.post("", response_model=SaleResponse, status_code=status.HTTP_201_CREATED)
-def create_sale(data: SaleCreate, session: Session = Depends(get_db)) -> SaleResponse:
+def create_sale(
+    data: SaleCreate,
+    _principal: AuthenticatedPrincipal = Depends(require_owner_mutation_principal),
+    session: Session = Depends(get_db),
+) -> SaleResponse:
     try:
         return record_sale(session, data)
     except ProductNotFoundError:
@@ -42,6 +48,7 @@ def retrieve_sales(
     product_id: int | None = Query(default=None, ge=1),
     sold_from: AwareDatetime | None = None,
     sold_before: AwareDatetime | None = None,
+    _principal: AuthenticatedPrincipal = Depends(get_current_principal),
     session: Session = Depends(get_db),
 ) -> SaleListResponse:
     if sold_from is not None and sold_before is not None and sold_from >= sold_before:
@@ -73,7 +80,11 @@ def retrieve_sales(
 
 
 @router.get("/{sale_id}", response_model=SaleResponse)
-def retrieve_sale(sale_id: int, session: Session = Depends(get_db)) -> SaleResponse:
+def retrieve_sale(
+    sale_id: int,
+    _principal: AuthenticatedPrincipal = Depends(get_current_principal),
+    session: Session = Depends(get_db),
+) -> SaleResponse:
     try:
         return get_sale(session, sale_id)
     except SaleNotFoundError:

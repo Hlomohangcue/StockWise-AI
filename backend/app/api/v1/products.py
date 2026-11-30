@@ -3,8 +3,10 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
+from backend.app.api.v1.auth import get_current_principal, require_owner_mutation_principal
 from backend.app.database import get_db
 from backend.app.schemas.product import ProductCreate, ProductListResponse, ProductResponse, ProductUpdate
+from backend.app.services.authentication import AuthenticatedPrincipal
 from backend.app.services.products import (
     DuplicateSKUError,
     ProductNotFoundError,
@@ -20,7 +22,11 @@ router = APIRouter(prefix="/products", tags=["Products"])
 
 
 @router.post("", response_model=ProductResponse, status_code=status.HTTP_201_CREATED)
-def create_product_endpoint(data: ProductCreate, session: Session = Depends(get_db)) -> ProductResponse:
+def create_product_endpoint(
+    data: ProductCreate,
+    _principal: AuthenticatedPrincipal = Depends(require_owner_mutation_principal),
+    session: Session = Depends(get_db),
+) -> ProductResponse:
     try:
         return create_product(session, data)
     except DuplicateSKUError:
@@ -32,6 +38,7 @@ def list_products_endpoint(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
     is_active: bool | None = Query(default=None),
+    _principal: AuthenticatedPrincipal = Depends(get_current_principal),
     session: Session = Depends(get_db),
 ) -> ProductListResponse:
     items, total, total_pages = list_products(
@@ -52,7 +59,11 @@ def list_products_endpoint(
 
 
 @router.get("/{product_id}", response_model=ProductResponse)
-def retrieve_product_endpoint(product_id: int, session: Session = Depends(get_db)) -> ProductResponse:
+def retrieve_product_endpoint(
+    product_id: int,
+    _principal: AuthenticatedPrincipal = Depends(get_current_principal),
+    session: Session = Depends(get_db),
+) -> ProductResponse:
     try:
         return get_product(session, product_id)
     except ProductNotFoundError:
@@ -63,6 +74,7 @@ def retrieve_product_endpoint(product_id: int, session: Session = Depends(get_db
 def update_product_endpoint(
     product_id: int,
     data: ProductUpdate,
+    _principal: AuthenticatedPrincipal = Depends(require_owner_mutation_principal),
     session: Session = Depends(get_db),
 ) -> ProductResponse:
     try:
@@ -74,7 +86,11 @@ def update_product_endpoint(
 
 
 @router.delete("/{product_id}", response_model=ProductResponse)
-def deactivate_product_endpoint(product_id: int, session: Session = Depends(get_db)) -> ProductResponse:
+def deactivate_product_endpoint(
+    product_id: int,
+    _principal: AuthenticatedPrincipal = Depends(require_owner_mutation_principal),
+    session: Session = Depends(get_db),
+) -> ProductResponse:
     try:
         return deactivate_product(session, product_id)
     except ProductNotFoundError:

@@ -9,22 +9,65 @@ from sqlalchemy.orm import sessionmaker
 from backend.app import main as main_module
 from backend.app.database import Base, create_database_engine, get_db
 from backend.app.models import InventoryBalance, Sale, SaleItem, StockMovement
+from backend.app.models import User
+from backend.app.security.passwords import hash_password
+from backend.app.security.rate_limit import LoginRateLimiter
+
+
+ORIGIN = "https://stockwise.example.test"
+OWNER_EMAIL = "owner@example.com"
+OWNER_PASSWORD = "owner sales password"
+STAFF_EMAIL = "staff@example.com"
+STAFF_PASSWORD = "staff sales password"
+TEMP_STAFF_EMAIL = "temporary-staff@example.com"
+TEMP_STAFF_PASSWORD = "temporary staff password"
 
 
 @pytest.fixture
 def sales_context(tmp_path, monkeypatch):
+    monkeypatch.setenv("STOCKWISE_AUTH_ENVIRONMENT", "test")
+    monkeypatch.setenv("STOCKWISE_AUTH_ALLOWED_ORIGINS", ORIGIN)
+    monkeypatch.setenv("STOCKWISE_AUTH_SESSION_COOKIE_NAME", "stockwise_session")
+    monkeypatch.setattr("backend.app.api.v1.auth.login_rate_limiter", LoginRateLimiter())
     database_file = tmp_path / "sales-api" / "test.db"
     engine = create_database_engine(f"sqlite:///{database_file.as_posix()}")
+    Base.metadata.create_all(engine)
     monkeypatch.setattr(main_module, "engine", engine)
     factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    with factory() as session:
+        session.add_all(
+            [
+                User(
+                    email=OWNER_EMAIL,
+                    password_hash=hash_password(OWNER_PASSWORD),
+                    role="owner",
+                ),
+                User(
+                    email=STAFF_EMAIL,
+                    password_hash=hash_password(STAFF_PASSWORD),
+                    role="staff",
+                ),
+                User(
+                    email=TEMP_STAFF_EMAIL,
+                    password_hash=hash_password(TEMP_STAFF_PASSWORD),
+                    role="staff",
+                    must_change_password=True,
+                ),
+            ]
+        )
+        session.commit()
 
     def override_get_db():
         with factory() as session:
             yield session
 
     main_module.app.dependency_overrides[get_db] = override_get_db
+    from backend.app.api.v1.auth import get_auth_session_factory
+
+    main_module.app.dependency_overrides[get_auth_session_factory] = lambda: factory
     try:
         with TestClient(main_module.app) as client:
+            assert login_as(client, OWNER_EMAIL, OWNER_PASSWORD).status_code == 200
             yield client, factory
     finally:
         main_module.app.dependency_overrides.clear()
@@ -47,7 +90,11 @@ def product_payload(sku="SALE-API-001", **overrides):
 
 
 def create_product(client, sku="SALE-API-001", **overrides):
-    response = client.post("/api/v1/products", json=product_payload(sku, **overrides))
+    response = client.post(
+        "/api/v1/products",
+        headers={"Origin": ORIGIN},
+        json=product_payload(sku, **overrides),
+    )
     assert response.status_code == 201
     return response.json()
 
@@ -55,13 +102,140 @@ def create_product(client, sku="SALE-API-001", **overrides):
 def receive(client, product_id, quantity):
     response = client.post(
         "/api/v1/inventory/receive",
+        headers={"Origin": ORIGIN},
         json={"product_id": product_id, "quantity": quantity},
     )
     assert response.status_code == 201
 
 
-def post_sale(client, items, **overrides):
-    return client.post("/api/v1/sales", json={"items": items, **overrides})
+def login_as(client, email, password):
+    return client.post(
+        "/api/v1/auth/login",
+        headers={"Origin": ORIGIN},
+        json={"email": email, "password": password},
+    )
+
+
+def post_sale(client, items, *, origin=ORIGIN, **overrides):
+    headers = {"Origin": origin} if origin is not None else {}
+    return client.post(
+        "/api/v1/sales",
+        headers=headers,
+        json={"items": items, **overrides},
+    )
+
+
+def test_sales_creation_requires_owner_and_trusted_origin(sales_context):
+    client, factory = sales_context
+    payload = [{"product_id": 1, "quantity": "1.000", "unit_price": "2.00"}]
+
+    client.cookies.clear()
+    anonymous = post_sale(client, payload)
+    assert anonymous.status_code == 401
+
+    assert login_as(client, STAFF_EMAIL, STAFF_PASSWORD).status_code == 200
+    staff = post_sale(client, payload)
+    assert staff.status_code == 403
+
+    assert login_as(client, OWNER_EMAIL, OWNER_PASSWORD).status_code == 200
+    missing_origin = post_sale(client, payload, origin=None)
+    untrusted_origin = post_sale(client, payload, origin="https://attacker.example")
+    assert missing_origin.status_code == untrusted_origin.status_code == 403
+
+    product_id = create_product(client)["id"]
+    receive(client, product_id, "1.000")
+    owner_sale = post_sale(
+        client,
+        [{"product_id": product_id, "quantity": "1.000", "unit_price": "2.00"}],
+    )
+    assert owner_sale.status_code == 201
+    with factory() as session:
+        assert session.scalar(select(func.count()).select_from(Sale)) == 1
+
+
+def test_sales_creation_rejects_cross_site_request_without_mutating_inventory(sales_context):
+    client, factory = sales_context
+    product = create_product(client)
+    receive(client, product["id"], "2.000")
+
+    with factory() as session:
+        starting_movement_count = session.scalar(
+            select(func.count()).select_from(StockMovement)
+        )
+        starting_balance = session.scalar(
+            select(InventoryBalance.quantity_on_hand).where(
+                InventoryBalance.product_id == product["id"]
+            )
+        )
+
+    response = client.post(
+        "/api/v1/sales",
+        headers={"Origin": ORIGIN, "Sec-Fetch-Site": "cross-site"},
+        json={
+            "items": [
+                {"product_id": product["id"], "quantity": "1.000", "unit_price": "2.00"}
+            ]
+        },
+    )
+
+    assert response.status_code == 403
+    assert response.json() == {"detail": "Request origin is not allowed."}
+    with factory() as session:
+        assert session.scalar(select(func.count()).select_from(Sale)) == 0
+        assert session.scalar(select(func.count()).select_from(SaleItem)) == 0
+        assert session.scalar(select(func.count()).select_from(StockMovement)) == starting_movement_count
+        assert session.scalar(
+            select(InventoryBalance.quantity_on_hand).where(
+                InventoryBalance.product_id == product["id"]
+            )
+        ) == starting_balance == Decimal("2.000")
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "payload"),
+    [
+        ("get", "/api/v1/sales", None),
+        ("get", "/api/v1/sales/999", None),
+        (
+            "post",
+            "/api/v1/sales",
+            {"items": [{"product_id": 1, "quantity": "1.000", "unit_price": "2.00"}]},
+        ),
+    ],
+)
+def test_sales_routes_reject_temporary_password_accounts(sales_context, method, path, payload):
+    client, _ = sales_context
+    assert login_as(client, TEMP_STAFF_EMAIL, TEMP_STAFF_PASSWORD).status_code == 200
+    request = getattr(client, method)
+    headers = {"Origin": ORIGIN} if method == "post" else None
+    response = request(path, json=payload, headers=headers) if payload is not None else request(path)
+    assert response.status_code == 403
+
+
+def test_sales_history_requires_authentication(sales_context):
+    client, _ = sales_context
+    client.cookies.clear()
+
+    assert client.get("/api/v1/sales").status_code == 401
+    assert client.get("/api/v1/sales/1").status_code == 401
+
+
+def test_staff_can_read_sales_history_and_detail(sales_context):
+    client, _ = sales_context
+    product = create_product(client)
+    receive(client, product["id"], "1.000")
+    sale = post_sale(
+        client,
+        [{"product_id": product["id"], "quantity": "1.000", "unit_price": "2.00"}],
+    )
+    assert sale.status_code == 201
+
+    assert login_as(client, STAFF_EMAIL, STAFF_PASSWORD).status_code == 200
+    history = client.get("/api/v1/sales")
+    detail = client.get(f"/api/v1/sales/{sale.json()['id']}")
+    assert history.status_code == detail.status_code == 200
+    assert history.json()["total"] == 1
+    assert detail.json()["id"] == sale.json()["id"]
 
 
 def test_create_multiline_sale_records_actual_prices_and_linked_issue_movements(sales_context):
@@ -145,7 +319,11 @@ def test_unknown_product_returns_404_and_inactive_product_can_be_sold(sales_cont
 
     product = create_product(client)
     receive(client, product["id"], "1.000")
-    assert client.patch(f"/api/v1/products/{product['id']}", json={"is_active": False}).status_code == 200
+    assert client.patch(
+        f"/api/v1/products/{product['id']}",
+        headers={"Origin": ORIGIN},
+        json={"is_active": False},
+    ).status_code == 200
     sale = post_sale(
         client,
         [{"product_id": product["id"], "quantity": "1.000", "unit_price": "1.75"}],

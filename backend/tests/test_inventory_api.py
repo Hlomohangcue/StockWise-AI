@@ -2,26 +2,62 @@ from decimal import Decimal
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import func, select
 from sqlalchemy.orm import sessionmaker
 
 from backend.app import main as main_module
-from backend.app.database import create_database_engine, get_db
+from backend.app.database import Base, create_database_engine, get_db
+from backend.app.models import InventoryBalance, Product, StockMovement, User
+from backend.app.security.passwords import hash_password
+from backend.app.security.rate_limit import LoginRateLimiter
+
+
+ORIGIN = "https://stockwise.example.test"
+OWNER_EMAIL = "owner@example.com"
+OWNER_PASSWORD = "owner inventory password"
+STAFF_EMAIL = "staff@example.com"
+STAFF_PASSWORD = "staff inventory password"
+TEMP_STAFF_EMAIL = "temporary-staff@example.com"
+TEMP_STAFF_PASSWORD = "temporary staff password"
 
 
 @pytest.fixture
 def inventory_client(tmp_path, monkeypatch):
+    monkeypatch.setenv("STOCKWISE_AUTH_ENVIRONMENT", "test")
+    monkeypatch.setenv("STOCKWISE_AUTH_ALLOWED_ORIGINS", ORIGIN)
+    monkeypatch.setenv("STOCKWISE_AUTH_SESSION_COOKIE_NAME", "stockwise_session")
+    monkeypatch.setattr("backend.app.api.v1.auth.login_rate_limiter", LoginRateLimiter())
     database_file = tmp_path / "inventory-api" / "test.db"
     engine = create_database_engine(f"sqlite:///{database_file.as_posix()}")
+    Base.metadata.create_all(engine)
     monkeypatch.setattr(main_module, "engine", engine)
     factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    with factory() as session:
+        session.add_all(
+            [
+                User(email=OWNER_EMAIL, password_hash=hash_password(OWNER_PASSWORD), role="owner"),
+                User(email=STAFF_EMAIL, password_hash=hash_password(STAFF_PASSWORD), role="staff"),
+                User(
+                    email=TEMP_STAFF_EMAIL,
+                    password_hash=hash_password(TEMP_STAFF_PASSWORD),
+                    role="staff",
+                    must_change_password=True,
+                ),
+            ]
+        )
+        session.commit()
 
     def override_get_db():
         with factory() as session:
             yield session
 
     main_module.app.dependency_overrides[get_db] = override_get_db
+    from backend.app.api.v1.auth import get_auth_session_factory
+
+    main_module.app.dependency_overrides[get_auth_session_factory] = lambda: factory
     try:
-        with TestClient(main_module.app) as client:
+        with TestClient(main_module.app, headers={"Origin": ORIGIN}) as client:
+            assert login_as(client, OWNER_EMAIL, OWNER_PASSWORD).status_code == 200
             yield client
     finally:
         main_module.app.dependency_overrides.clear()
@@ -45,6 +81,128 @@ def product_payload(**overrides):
 
 def create_product(client, **overrides):
     return client.post("/api/v1/products", json=product_payload(**overrides)).json()
+
+
+def login_as(client, email, password):
+    return client.post(
+        "/api/v1/auth/login",
+        headers={"Origin": ORIGIN},
+        json={"email": email, "password": password},
+    )
+
+
+def inventory_mutation_requests(product_id=1):
+    return [
+        (
+            "post",
+            "/api/v1/inventory/receive",
+            {"product_id": product_id, "quantity": "1.000"},
+        ),
+        (
+            "post",
+            "/api/v1/inventory/issue",
+            {"product_id": product_id, "quantity": "1.000"},
+        ),
+        (
+            "post",
+            "/api/v1/inventory/adjustments",
+            {"product_id": product_id, "target_quantity": "3.000", "reason": "Count"},
+        ),
+    ]
+
+
+def send_request(client, method, path, payload=None, *, headers=None):
+    request = getattr(client, method)
+    if payload is None:
+        return request(path, headers=headers)
+    return request(path, json=payload, headers=headers)
+
+
+def test_anonymous_requests_are_rejected_for_all_inventory_routes(inventory_client):
+    inventory_client.cookies.clear()
+    requests = [
+        ("get", "/api/v1/inventory/1/balance", None),
+        ("get", "/api/v1/inventory/movements", None),
+        ("get", "/api/v1/inventory/1/movements", None),
+        *inventory_mutation_requests(),
+    ]
+
+    for method, path, payload in requests:
+        assert send_request(inventory_client, method, path, payload).status_code == 401
+
+
+def test_staff_can_read_all_inventory_routes(inventory_client):
+    product = create_product(inventory_client)
+    received = inventory_client.post(
+        "/api/v1/inventory/receive",
+        json={"product_id": product["id"], "quantity": "2.000"},
+    )
+    assert received.status_code == 201
+    assert login_as(inventory_client, STAFF_EMAIL, STAFF_PASSWORD).status_code == 200
+
+    responses = [
+        inventory_client.get(f"/api/v1/inventory/{product['id']}/balance"),
+        inventory_client.get("/api/v1/inventory/movements"),
+        inventory_client.get(f"/api/v1/inventory/{product['id']}/movements"),
+    ]
+
+    assert [response.status_code for response in responses] == [200, 200, 200]
+
+
+@pytest.mark.parametrize("auth_mode", ["staff", "untrusted_origin", "cross_site"])
+def test_rejected_inventory_mutations_do_not_change_stock(inventory_client, auth_mode):
+    product = create_product(inventory_client)
+    received = inventory_client.post(
+        "/api/v1/inventory/receive",
+        json={"product_id": product["id"], "quantity": "2.000"},
+    )
+    assert received.status_code == 201
+    if auth_mode == "staff":
+        assert login_as(inventory_client, STAFF_EMAIL, STAFF_PASSWORD).status_code == 200
+        headers = {"Origin": ORIGIN}
+        expected_detail = "Owner access is required."
+    elif auth_mode == "untrusted_origin":
+        headers = {"Origin": "https://attacker.example"}
+        expected_detail = "Request origin is not allowed."
+    else:
+        headers = {"Origin": ORIGIN, "Sec-Fetch-Site": "cross-site"}
+        expected_detail = "Request origin is not allowed."
+
+    for method, path, payload in inventory_mutation_requests(product["id"]):
+        response = send_request(inventory_client, method, path, payload, headers=headers)
+        assert response.status_code == 403
+        assert response.json() == {"detail": expected_detail}
+
+    # The test fixture's database is isolated; inspect it through the app's
+    # configured engine to prove rejected requests had no inventory effects.
+    engine = main_module.engine
+    with engine.connect() as connection:
+        balance = connection.execute(
+            select(InventoryBalance.quantity_on_hand).where(
+                InventoryBalance.product_id == product["id"]
+            )
+        ).scalar_one()
+        movement_count = connection.execute(
+            select(func.count()).select_from(StockMovement)
+        ).scalar_one()
+    assert balance == Decimal("2.000")
+    assert movement_count == 1
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "payload"),
+    [
+        ("get", "/api/v1/inventory/1/balance", None),
+        ("get", "/api/v1/inventory/movements", None),
+        ("get", "/api/v1/inventory/1/movements", None),
+        *inventory_mutation_requests(),
+    ],
+)
+def test_temporary_password_staff_cannot_access_inventory_routes(
+    inventory_client, method, path, payload
+):
+    assert login_as(inventory_client, TEMP_STAFF_EMAIL, TEMP_STAFF_PASSWORD).status_code == 200
+    assert send_request(inventory_client, method, path, payload).status_code == 403
 
 
 def test_receive_and_balance_for_new_product(inventory_client):

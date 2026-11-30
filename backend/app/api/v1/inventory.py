@@ -3,6 +3,7 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.orm import Session
 
+from backend.app.api.v1.auth import get_current_principal, require_owner_mutation_principal
 from backend.app.database import get_db
 from backend.app.schemas.inventory import (
     InventoryBalanceResponse,
@@ -23,6 +24,7 @@ from backend.app.services.inventory import (
     list_product_movements,
     receive_stock,
 )
+from backend.app.services.authentication import AuthenticatedPrincipal
 
 
 router = APIRouter(
@@ -61,7 +63,11 @@ def _raise_inventory_conflict() -> None:
     status_code=status.HTTP_201_CREATED,
     description="Receive stock for any existing product, including inactive products.",
 )
-def receive_inventory(data: StockMovementRequest, session: Session = Depends(get_db)):
+def receive_inventory(
+    data: StockMovementRequest,
+    _principal: AuthenticatedPrincipal = Depends(require_owner_mutation_principal),
+    session: Session = Depends(get_db),
+):
     try:
         result = receive_stock(
             session,
@@ -83,7 +89,11 @@ def receive_inventory(data: StockMovementRequest, session: Session = Depends(get
     status_code=status.HTTP_201_CREATED,
     description="Issue stock for any existing product, including inactive products.",
 )
-def issue_inventory(data: StockMovementRequest, session: Session = Depends(get_db)):
+def issue_inventory(
+    data: StockMovementRequest,
+    _principal: AuthenticatedPrincipal = Depends(require_owner_mutation_principal),
+    session: Session = Depends(get_db),
+):
     try:
         result = issue_stock(
             session,
@@ -113,6 +123,7 @@ def issue_inventory(data: StockMovementRequest, session: Session = Depends(get_d
 def adjust_inventory(
     data: StockAdjustmentRequest,
     response: Response,
+    _principal: AuthenticatedPrincipal = Depends(require_owner_mutation_principal),
     session: Session = Depends(get_db),
 ):
     try:
@@ -133,7 +144,11 @@ def adjust_inventory(
 
 
 @router.get("/{product_id}/balance", response_model=InventoryBalanceResponse)
-def retrieve_inventory_balance(product_id: int, session: Session = Depends(get_db)):
+def retrieve_inventory_balance(
+    product_id: int,
+    _principal: AuthenticatedPrincipal = Depends(get_current_principal),
+    session: Session = Depends(get_db),
+):
     try:
         result = get_balance(session, product_id)
     except ProductNotFoundError:
@@ -152,6 +167,7 @@ def retrieve_all_movements(
     product_id: int | None = Query(default=None, ge=1),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
+    _principal: AuthenticatedPrincipal = Depends(get_current_principal),
     session: Session = Depends(get_db),
 ):
     try:
@@ -171,6 +187,7 @@ def retrieve_product_movements(
     product_id: int,
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
+    _principal: AuthenticatedPrincipal = Depends(get_current_principal),
     session: Session = Depends(get_db),
 ):
     try:

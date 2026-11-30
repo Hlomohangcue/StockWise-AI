@@ -3,5 +3,7 @@ uvicorn[standard]
 sqlalchemy
 alembic
 pydantic-settings
+argon2-cffi
+email-validator
 pytest
 httpx

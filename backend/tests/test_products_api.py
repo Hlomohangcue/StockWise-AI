@@ -7,21 +7,54 @@ from sqlalchemy.orm import sessionmaker
 
 from backend.app import main as main_module
 from backend.app.database import Base, create_database_engine, get_db
-from backend.app.models import Product
+from backend.app.models import Product, User
+from backend.app.security.passwords import hash_password
+from backend.app.security.rate_limit import LoginRateLimiter
+
+
+ORIGIN = "https://stockwise.example.test"
+OWNER_EMAIL = "owner@example.com"
+OWNER_PASSWORD = "owner products password"
+STAFF_EMAIL = "staff@example.com"
+STAFF_PASSWORD = "staff products password"
+TEMP_STAFF_EMAIL = "temporary-staff@example.com"
+TEMP_STAFF_PASSWORD = "temporary staff password"
 
 
 @pytest.fixture
 def test_database(tmp_path, monkeypatch):
+    monkeypatch.setenv("STOCKWISE_AUTH_ENVIRONMENT", "test")
+    monkeypatch.setenv("STOCKWISE_AUTH_ALLOWED_ORIGINS", ORIGIN)
+    monkeypatch.setenv("STOCKWISE_AUTH_SESSION_COOKIE_NAME", "stockwise_session")
+    monkeypatch.setattr("backend.app.api.v1.auth.login_rate_limiter", LoginRateLimiter())
     database_file = tmp_path / "product-api" / "test.db"
     test_engine = create_database_engine(f"sqlite:///{database_file.as_posix()}")
+    Base.metadata.create_all(test_engine)
     monkeypatch.setattr(main_module, "engine", test_engine)
     factory = sessionmaker(bind=test_engine, autoflush=False, autocommit=False)
+    with factory() as session:
+        session.add_all(
+            [
+                User(email=OWNER_EMAIL, password_hash=hash_password(OWNER_PASSWORD), role="owner"),
+                User(email=STAFF_EMAIL, password_hash=hash_password(STAFF_PASSWORD), role="staff"),
+                User(
+                    email=TEMP_STAFF_EMAIL,
+                    password_hash=hash_password(TEMP_STAFF_PASSWORD),
+                    role="staff",
+                    must_change_password=True,
+                ),
+            ]
+        )
+        session.commit()
 
     def override_get_db():
         with factory() as session:
             yield session
 
     main_module.app.dependency_overrides[get_db] = override_get_db
+    from backend.app.api.v1.auth import get_auth_session_factory
+
+    main_module.app.dependency_overrides[get_auth_session_factory] = lambda: factory
     try:
         yield factory
     finally:
@@ -31,7 +64,8 @@ def test_database(tmp_path, monkeypatch):
 
 @pytest.fixture
 def client(test_database):
-    with TestClient(main_module.app) as test_client:
+    with TestClient(main_module.app, headers={"Origin": ORIGIN}) as test_client:
+        assert login_as(test_client, OWNER_EMAIL, OWNER_PASSWORD).status_code == 200
         yield test_client
 
 
@@ -54,6 +88,95 @@ def product_payload(**overrides):
 
 def create_product(client, **overrides):
     return client.post("/api/v1/products", json=product_payload(**overrides))
+
+
+def login_as(client, email, password):
+    return client.post(
+        "/api/v1/auth/login",
+        headers={"Origin": ORIGIN},
+        json={"email": email, "password": password},
+    )
+
+
+def product_mutation_requests(product_id=1):
+    return [
+        ("post", "/api/v1/products", product_payload(sku="DENIED-NEW")),
+        ("patch", f"/api/v1/products/{product_id}", {"name": "Unauthorized edit"}),
+        ("delete", f"/api/v1/products/{product_id}", None),
+    ]
+
+
+def send_request(client, method, path, payload=None, *, headers=None):
+    request = getattr(client, method)
+    if payload is None:
+        return request(path, headers=headers)
+    return request(path, json=payload, headers=headers)
+
+
+def test_anonymous_requests_are_rejected_for_all_product_routes(client):
+    client.cookies.clear()
+    requests = [
+        ("get", "/api/v1/products", None),
+        ("get", "/api/v1/products/1", None),
+        *product_mutation_requests(),
+    ]
+
+    for method, path, payload in requests:
+        assert send_request(client, method, path, payload).status_code == 401
+
+
+def test_staff_can_read_product_list_and_detail(client):
+    product = create_product(client).json()
+    assert login_as(client, STAFF_EMAIL, STAFF_PASSWORD).status_code == 200
+
+    listing = client.get("/api/v1/products")
+    detail = client.get(f"/api/v1/products/{product['id']}")
+
+    assert listing.status_code == detail.status_code == 200
+    assert listing.json()["total"] == 1
+    assert detail.json()["id"] == product["id"]
+
+
+@pytest.mark.parametrize("auth_mode", ["staff", "untrusted_origin", "cross_site"])
+def test_rejected_product_mutations_leave_product_data_unchanged(client, test_database, auth_mode):
+    original = create_product(client).json()
+    if auth_mode == "staff":
+        assert login_as(client, STAFF_EMAIL, STAFF_PASSWORD).status_code == 200
+        headers = {"Origin": ORIGIN}
+        expected_detail = "Owner access is required."
+    elif auth_mode == "untrusted_origin":
+        headers = {"Origin": "https://attacker.example"}
+        expected_detail = "Request origin is not allowed."
+    else:
+        headers = {"Origin": ORIGIN, "Sec-Fetch-Site": "cross-site"}
+        expected_detail = "Request origin is not allowed."
+
+    for method, path, payload in product_mutation_requests(original["id"]):
+        response = send_request(client, method, path, payload, headers=headers)
+        assert response.status_code == 403
+        assert response.json() == {"detail": expected_detail}
+
+    with test_database() as session:
+        products = session.scalars(select(Product).order_by(Product.id)).all()
+        assert len(products) == 1
+        assert products[0].id == original["id"]
+        assert products[0].name == original["name"]
+        assert products[0].is_active is True
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "payload"),
+    [
+        ("get", "/api/v1/products", None),
+        ("get", "/api/v1/products/1", None),
+        ("post", "/api/v1/products", product_payload(sku="TEMP-NEW")),
+        ("patch", "/api/v1/products/1", {"name": "Temporary edit"}),
+        ("delete", "/api/v1/products/1", None),
+    ],
+)
+def test_temporary_password_staff_cannot_access_product_routes(client, method, path, payload):
+    assert login_as(client, TEMP_STAFF_EMAIL, TEMP_STAFF_PASSWORD).status_code == 200
+    assert send_request(client, method, path, payload).status_code == 403
 
 
 def test_create_product_returns_created_product_with_decimal_values(client):
