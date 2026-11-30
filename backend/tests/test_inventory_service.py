@@ -9,6 +9,7 @@ from sqlalchemy.orm import sessionmaker
 
 from backend.app.database import Base, create_database_engine
 from backend.app.models import InventoryBalance, Product, StockMovement
+from backend.app.money import MAX_QUANTITY_MILLI
 from backend.app.services.inventory import (
     InventoryBusyError,
     InsufficientStockError,
@@ -63,6 +64,22 @@ def test_receive_creates_balance_and_records_before_after_quantities(database):
         assert second.movement.quantity_before == Decimal("1.125")
         assert second.movement.quantity_after == Decimal("1.500")
         assert session.scalar(select(func.count()).select_from(InventoryBalance)) == 1
+
+
+def test_inventory_balance_rejects_accumulation_above_supported_scaled_quantity(database):
+    _, factory = database
+    with factory() as session:
+        product_id = make_product(session)
+        maximum = Decimal(MAX_QUANTITY_MILLI).scaleb(-3)
+        receive_stock(session, product_id=product_id, quantity=maximum)
+        with pytest.raises(ValueError, match="supported precision"):
+            receive_stock(session, product_id=product_id, quantity=Decimal("0.001"))
+
+    with factory() as session:
+        assert session.scalar(
+            select(InventoryBalance.quantity_on_hand).where(InventoryBalance.product_id == product_id)
+        ) == maximum
+        assert session.scalar(select(func.count()).select_from(StockMovement)) == 1
 
 
 def test_stock_movement_is_allowed_for_inactive_existing_product(database):

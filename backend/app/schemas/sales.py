@@ -3,7 +3,9 @@
 from datetime import datetime, timezone
 from decimal import Decimal
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from backend.app.money import MAX_INT64, MonetaryRangeError, line_total_cents
 
 
 class SaleItemCreate(BaseModel):
@@ -14,6 +16,14 @@ class SaleItemCreate(BaseModel):
     # The client must send the actual price; catalogue price is never substituted.
     unit_price: Decimal = Field(ge=0, max_digits=12, decimal_places=2)
 
+    @model_validator(mode="after")
+    def validate_supported_line_total(self) -> "SaleItemCreate":
+        try:
+            line_total_cents(self.quantity, self.unit_price)
+        except (MonetaryRangeError, ValueError) as exc:
+            raise ValueError(str(exc)) from exc
+        return self
+
 
 class SaleCreate(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
@@ -21,6 +31,15 @@ class SaleCreate(BaseModel):
     items: list[SaleItemCreate] = Field(min_length=1)
     reference: str | None = Field(default=None, max_length=200)
     sold_at: AwareDatetime | None = None
+
+    @model_validator(mode="after")
+    def validate_supported_sale_total(self) -> "SaleCreate":
+        total_cents = 0
+        for item in self.items:
+            total_cents += line_total_cents(item.quantity, item.unit_price)
+            if total_cents > MAX_INT64:
+                raise ValueError("Sale total exceeds the supported 64-bit cent range.")
+        return self
 
 
 class SaleItemResponse(BaseModel):

@@ -95,6 +95,27 @@ def test_record_sale_defaults_timestamp_and_uses_half_up_line_rounding(database)
         assert sale.total_amount == Decimal("1.02")
 
 
+def test_sale_sums_line_totals_after_rounding_each_line(database):
+    _, factory = database
+    with factory() as session:
+        product_id = make_product(session)
+        receive_stock(session, product_id=product_id, quantity=Decimal("0.003"))
+        sale = record_sale(
+            session,
+            SaleCreate(
+                items=[
+                    {"product_id": product_id, "quantity": "0.001", "unit_price": "2.49"},
+                    {"product_id": product_id, "quantity": "0.001", "unit_price": "2.49"},
+                    {"product_id": product_id, "quantity": "0.001", "unit_price": "2.49"},
+                ]
+            ),
+        )
+        assert [item.line_total for item in sale.items] == [
+            Decimal("0.00"), Decimal("0.00"), Decimal("0.00")
+        ]
+        assert sale.total_amount == Decimal("0.00")
+
+
 def test_insufficient_later_line_rolls_back_all_sale_and_inventory_writes(database):
     _, factory = database
     with factory() as session:

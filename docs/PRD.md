@@ -349,3 +349,9 @@ The demonstration must use traceable sample data, not fabricated live business r
 **Document status:** Initial requirements baseline — ready for implementation review.
 
 **Version:** 1.0
+
+## 14. Approved MVP clarifications
+
+This section records approved clarifications to the original MVP baseline. It does not remove the functional requirements or acceptance criteria above.
+
+- **Money:** monetary values are stored in integer minor units; application calculations use Decimal and `ROUND_HALF_UP`. Existing values require a validated migration. See `DATABASE.md` and `BUSINESS_RULES.md`.

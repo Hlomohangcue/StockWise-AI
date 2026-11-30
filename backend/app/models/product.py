@@ -3,10 +3,12 @@
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import Boolean, CheckConstraint, DateTime, Integer, Numeric, String, Text, UniqueConstraint, func
+from sqlalchemy import Boolean, CheckConstraint, DateTime, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from backend.app.database import Base
+from backend.app.money import MAX_PRICE_CENTS
+from backend.app.scaled_types import MoneyCents
 
 
 class Product(Base):
@@ -18,8 +20,14 @@ class Product(Base):
         CheckConstraint("length(trim(sku)) > 0", name="ck_products_sku_nonempty"),
         CheckConstraint("length(trim(name)) > 0", name="ck_products_name_nonempty"),
         CheckConstraint("length(trim(unit)) > 0", name="ck_products_unit_nonempty"),
-        CheckConstraint("cost_price >= 0", name="ck_products_cost_price_nonnegative"),
-        CheckConstraint("selling_price >= 0", name="ck_products_selling_price_nonnegative"),
+        CheckConstraint(
+            f"typeof(cost_price_cents) = 'integer' AND cost_price_cents BETWEEN 0 AND {MAX_PRICE_CENTS}",
+            name="ck_products_cost_price_cents_range",
+        ),
+        CheckConstraint(
+            f"typeof(selling_price_cents) = 'integer' AND selling_price_cents BETWEEN 0 AND {MAX_PRICE_CENTS}",
+            name="ck_products_selling_price_cents_range",
+        ),
         CheckConstraint("reorder_level >= 0", name="ck_products_reorder_level_nonnegative"),
         CheckConstraint("safety_stock >= 0", name="ck_products_safety_stock_nonnegative"),
         CheckConstraint("lead_time_days >= 0", name="ck_products_lead_time_days_nonnegative"),
@@ -31,8 +39,8 @@ class Product(Base):
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     category: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
     unit: Mapped[str] = mapped_column(String(50), nullable=False)
-    cost_price: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
-    selling_price: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    cost_price: Mapped[Decimal] = mapped_column("cost_price_cents", MoneyCents(), nullable=False)
+    selling_price: Mapped[Decimal] = mapped_column("selling_price_cents", MoneyCents(), nullable=False)
     reorder_level: Mapped[int] = mapped_column(Integer, nullable=False)
     safety_stock: Mapped[int] = mapped_column(Integer, nullable=False)
     lead_time_days: Mapped[int] = mapped_column(Integer, nullable=False)

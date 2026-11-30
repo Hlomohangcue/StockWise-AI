@@ -1,0 +1,736 @@
+from __future__ import annotations
+
+import hashlib
+import sqlite3
+from contextlib import closing
+from datetime import datetime
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import sessionmaker
+
+from backend.app.database import Base
+import backend.app.migration_safety as migration_safety
+from backend.app.migration_safety import (
+    AdoptionRecoveryError,
+    BackupError,
+    IncompatibleDatabaseVersionError,
+    MigrationSafetyError,
+    SchemaValidationError,
+    _expected_baseline_objects,
+    _run_alembic,
+    _alembic_config,
+    adopt_existing_database,
+    create_verified_backup,
+    restore_database,
+    upgrade_database_safely,
+    validate_existing_database,
+    verify_database_integrity,
+    _canonical_sql,
+)
+from backend.app.models import Product, Sale, SaleItem, StockMovement
+
+
+ACTIVE_DATABASE = (Path(__file__).resolve().parents[1] / "data" / "stockwise.db").resolve()
+ARCHIVED_DATABASES = {
+    path.resolve()
+    for path in (Path(__file__).resolve().parents[1] / "data").glob("*.db")
+    if path.resolve() != ACTIVE_DATABASE
+}
+
+
+def assert_isolated(path: Path) -> None:
+    resolved = path.resolve()
+    assert resolved != ACTIVE_DATABASE
+    assert resolved not in ARCHIVED_DATABASES
+
+
+def sqlite_url(path: Path) -> str:
+    return f"sqlite:///{path.resolve().as_posix()}"
+
+
+def digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def model_schema_objects() -> dict[str, tuple[str, str, str]]:
+    engine = create_engine("sqlite://")
+    try:
+        Base.metadata.create_all(engine)
+        with engine.connect() as connection:
+            rows = connection.exec_driver_sql(
+                "SELECT type, name, tbl_name, sql FROM sqlite_master "
+                "WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
+            ).all()
+        return {
+            str(name): (str(kind), str(table), _canonical_sql(str(sql or "")))
+            for kind, name, table, sql in rows
+        }
+    finally:
+        engine.dispose()
+
+
+def test_fresh_database_is_created_by_alembic_baseline(tmp_path):
+    database = tmp_path / "fresh" / "stockwise.db"
+    assert_isolated(database)
+
+    upgrade_database_safely(database, confirm_upgrade=True)
+
+    with sqlite3.connect(database) as connection:
+        tables = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            )
+        }
+        assert tables == {
+            "products",
+            "inventory_balances",
+            "stock_movements",
+            "sales",
+            "sale_items",
+            "users",
+            "auth_sessions",
+            "alembic_version",
+        }
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == (
+            "0005_staff_lifecycle",
+        )
+    verify_database_integrity(database)
+
+
+def test_migration_schema_matches_model_schema_objects(tmp_path):
+    migrated = tmp_path / "migrated.db"
+    assert_isolated(migrated)
+    upgrade_database_safely(migrated, confirm_upgrade=True)
+
+    with sqlite3.connect(migrated) as connection:
+        migration_objects = {
+            str(name): (str(kind), str(table), _canonical_sql(str(sql or "")))
+            for kind, name, table, sql in connection.execute(
+                "SELECT type, name, tbl_name, sql FROM sqlite_master "
+                "WHERE name NOT LIKE 'sqlite_%' AND name != 'alembic_version' ORDER BY type, name"
+            )
+        }
+    expected = model_schema_objects()
+    assert migration_objects == expected
+
+
+def test_auth_foundation_migration_creates_constrained_user_and_session_tables(tmp_path):
+    database = tmp_path / "auth-foundation.db"
+    assert_isolated(database)
+    upgrade_database_safely(database, confirm_upgrade=True)
+
+    with sqlite3.connect(database) as connection:
+        user_sql = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='users'"
+        ).fetchone()[0]
+        session_sql = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='auth_sessions'"
+        ).fetchone()[0]
+        assert "ck_users_email_normalized" in user_sql
+        assert "ck_users_role_valid" in user_sql
+        assert "ck_users_password_hash_argon2id" in user_sql
+        assert "ck_auth_sessions_token_hash_sha256_hex" in session_sql
+        assert connection.execute("PRAGMA foreign_key_list('auth_sessions')").fetchall()
+        indexes = {
+            row[1]
+            for row in connection.execute("PRAGMA index_list('auth_sessions')").fetchall()
+        }
+        assert "ix_auth_sessions_user_revoked" in indexes
+        assert "ix_auth_sessions_expires_at" in indexes
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == (
+            "0005_staff_lifecycle",
+        )
+
+
+def test_staff_lifecycle_migration_defaults_existing_accounts_and_refuses_downgrade(tmp_path):
+    from alembic import command
+
+    from backend.app.migration_safety import _alembic_config
+
+    database = tmp_path / "staff-lifecycle-migration.db"
+    assert_isolated(database)
+    _run_alembic(database, "upgrade", "0004_single_owner")
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "INSERT INTO users (email,password_hash,role) VALUES "
+            "('owner@example.com','$argon2id$placeholder','owner'),"
+            "('staff@example.com','$argon2id$placeholder','staff')"
+        )
+
+    command.upgrade(_alembic_config(database), "head")
+    with sqlite3.connect(database) as connection:
+        assert connection.execute(
+            "SELECT email,must_change_password FROM users ORDER BY id"
+        ).fetchall() == [("owner@example.com", 0), ("staff@example.com", 0)]
+        connection.execute(
+            "UPDATE users SET must_change_password=1 WHERE role='staff'"
+        )
+
+    with pytest.raises(RuntimeError, match="temporary-password state"):
+        command.downgrade(_alembic_config(database), "0004_single_owner")
+
+    with sqlite3.connect(database) as connection:
+        assert connection.execute(
+            "SELECT role,must_change_password FROM users ORDER BY id"
+        ).fetchall() == [("owner", 0), ("staff", 1)]
+        assert connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='index' AND name='uq_users_single_owner'"
+        ).fetchone() is not None
+
+
+def test_single_owner_migration_enforces_partial_unique_index_and_refuses_downgrade(tmp_path):
+    from alembic import command
+
+    from backend.app.migration_safety import _alembic_config
+
+    database = tmp_path / "single-owner.db"
+    assert_isolated(database)
+    _run_alembic(database, "upgrade", "0004_single_owner")
+
+    with sqlite3.connect(database) as connection:
+        index = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='uq_users_single_owner'"
+        ).fetchone()
+        assert index is not None
+        assert "UNIQUE INDEX" in index[0].upper()
+        assert "WHERE role = 'owner'" in index[0]
+        connection.execute(
+            "INSERT INTO users (email,password_hash,role) VALUES "
+            "('owner@example.com','$argon2id$placeholder','owner')"
+        )
+        connection.execute(
+            "INSERT INTO users (email,password_hash,role) VALUES "
+            "('staff1@example.com','$argon2id$placeholder','staff'),"
+            "('staff2@example.com','$argon2id$placeholder','staff')"
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(
+                "INSERT INTO users (email,password_hash,role) VALUES "
+                "('owner2@example.com','$argon2id$placeholder','owner')"
+            )
+
+    with pytest.raises(RuntimeError, match="one-owner invariant"):
+        command.downgrade(_alembic_config(database), "0003_auth_foundation")
+
+    with sqlite3.connect(database) as connection:
+        assert connection.execute(
+            "SELECT count(*) FROM users WHERE role='owner'"
+        ).fetchone() == (1,)
+        assert connection.execute(
+            "SELECT count(*) FROM users WHERE role='staff'"
+        ).fetchone() == (2,)
+
+
+def test_auth_migration_chain_refuses_destructive_downgrade(tmp_path):
+    from alembic import command
+
+    database = tmp_path / "auth-no-downgrade.db"
+    assert_isolated(database)
+    upgrade_database_safely(database, confirm_upgrade=True)
+
+    with pytest.raises(RuntimeError, match="temporary-password state"):
+        command.downgrade(_alembic_config(database), "0002_scaled_integer_values")
+
+
+def test_migrated_sale_item_check_matches_model_and_enforces_half_up(tmp_path):
+    database = tmp_path / "sale-item-check.db"
+    assert_isolated(database)
+    upgrade_database_safely(database, confirm_upgrade=True)
+    engine = create_engine(sqlite_url(database))
+    try:
+        model_engine = create_engine("sqlite://")
+        try:
+            Base.metadata.create_all(model_engine)
+            model_checks = {
+                item["name"]: " ".join(item["sqltext"].split())
+                for item in inspect(model_engine).get_check_constraints("sale_items")
+            }
+            migrated_checks = {
+                item["name"]: " ".join(item["sqltext"].split())
+                for item in inspect(engine).get_check_constraints("sale_items")
+            }
+            assert migrated_checks == model_checks
+            assert "quantity_milli" in migrated_checks[
+                "ck_sale_items_line_total_matches_quantity_price"
+            ]
+        finally:
+            model_engine.dispose()
+
+        factory = sessionmaker(bind=engine)
+        with factory() as session:
+            product = Product(
+                sku="ROUND-HALF-UP",
+                name="Rounding test",
+                unit="item",
+                cost_price=Decimal("1.00"),
+                selling_price=Decimal("2.01"),
+                reorder_level=0,
+                safety_stock=0,
+                lead_time_days=0,
+            )
+            sale = Sale(sold_at=datetime(2026, 1, 1), total_amount=Decimal("1.01"))
+            session.add_all([product, sale])
+            session.flush()
+            valid_movement = StockMovement(
+                product_id=product.id,
+                movement_type="ISSUE",
+                quantity=Decimal("0.500"),
+                quantity_before=Decimal("1.000"),
+                quantity_after=Decimal("0.500"),
+            )
+            invalid_movement = StockMovement(
+                product_id=product.id,
+                movement_type="ISSUE",
+                quantity=Decimal("0.500"),
+                quantity_before=Decimal("1.000"),
+                quantity_after=Decimal("0.500"),
+            )
+            session.add_all([valid_movement, invalid_movement])
+            session.commit()
+            ids = product.id, sale.id, valid_movement.id, invalid_movement.id
+
+        product_id, sale_id, valid_movement_id, invalid_movement_id = ids
+        insert = text(
+            "INSERT INTO sale_items "
+            "(sale_id, product_id, stock_movement_id, product_sku, product_name, "
+            "quantity_milli, unit_price_cents, line_total_cents) "
+            "VALUES (:sale, :product, :movement, 'ROUND-HALF-UP', 'Rounding test', "
+            "500, 201, :total)"
+        )
+        with engine.begin() as connection:
+            connection.execute(
+                insert,
+                {"sale": sale_id, "product": product_id, "movement": valid_movement_id, "total": 101},
+            )
+        with pytest.raises(IntegrityError):
+            with engine.begin() as connection:
+                connection.execute(
+                    insert,
+                    {"sale": sale_id, "product": product_id, "movement": invalid_movement_id, "total": 100},
+                )
+    finally:
+        engine.dispose()
+
+
+def compatible_unversioned_fixture(path: Path) -> Path:
+    assert_isolated(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _run_alembic(path, "upgrade", "0001_initial")
+    engine = create_engine(sqlite_url(path))
+    try:
+        with engine.begin() as connection:
+            connection.exec_driver_sql("DROP TABLE alembic_version")
+    finally:
+        engine.dispose()
+    return path
+
+
+def versioned_baseline_fixture(path: Path, *, cost_price="1.25") -> Path:
+    assert_isolated(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _run_alembic(path, "upgrade", "0001_initial")
+    with closing(sqlite3.connect(path)) as connection:
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute(
+            "INSERT INTO products (sku,name,unit,cost_price,selling_price,reorder_level,safety_stock,lead_time_days) "
+            "VALUES ('MIGRATE-1','Migrated item','unit',?,2.50,0,0,0)",
+            (cost_price,),
+        )
+        connection.execute(
+            "INSERT INTO inventory_balances (product_id,quantity_on_hand) VALUES (1,0.500)"
+        )
+        connection.execute(
+            "INSERT INTO stock_movements (product_id,movement_type,quantity,quantity_before,quantity_after) "
+            "VALUES (1,'ISSUE',0.500,1.000,0.500)"
+        )
+        connection.execute(
+            "INSERT INTO sales (sold_at,total_amount) VALUES ('2026-01-01 00:00:00',1.25)"
+        )
+        connection.execute(
+            "INSERT INTO sale_items (sale_id,product_id,stock_movement_id,product_sku,product_name,quantity,unit_price,line_total) "
+            "VALUES (1,1,1,'MIGRATE-1','Migrated item',0.500,2.50,1.25)"
+        )
+        connection.commit()
+    return path
+
+
+def test_integer_scaled_upgrade_preserves_exact_decimal_business_values(tmp_path):
+    from backend.app.models import InventoryBalance
+
+    database = versioned_baseline_fixture(tmp_path / "versioned-with-data.db")
+    backup = tmp_path / "backup" / "before-scaled-values.db"
+    upgrade_database_safely(
+        database,
+        backup_path=backup,
+        confirm_upgrade=True,
+    )
+    verify_database_integrity(backup)
+
+    with sqlite3.connect(database) as connection:
+        assert connection.execute(
+            "SELECT cost_price_cents,selling_price_cents FROM products"
+        ).fetchone() == (125, 250)
+        assert connection.execute(
+            "SELECT quantity_on_hand_milli FROM inventory_balances"
+        ).fetchone() == (500,)
+        assert connection.execute(
+            "SELECT quantity_milli,quantity_before_milli,quantity_after_milli FROM stock_movements"
+        ).fetchone() == (500, 1000, 500)
+        assert connection.execute(
+            "SELECT total_amount_cents FROM sales"
+        ).fetchone() == (125,)
+        assert connection.execute(
+            "SELECT quantity_milli,unit_price_cents,line_total_cents FROM sale_items"
+        ).fetchone() == (500, 250, 125)
+
+    engine = create_engine(sqlite_url(database))
+    try:
+        with sessionmaker(bind=engine)() as session:
+            product = session.query(Product).one()
+            balance = session.query(InventoryBalance).one()
+            sale = session.query(Sale).one()
+            item = session.query(SaleItem).one()
+            assert product.cost_price == Decimal("1.25")
+            assert product.selling_price == Decimal("2.50")
+            assert balance.quantity_on_hand == Decimal("0.500")
+            assert sale.total_amount == Decimal("1.25")
+            assert item.unit_price == Decimal("2.50")
+            assert item.line_total == Decimal("1.25")
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("cost_price", ["1.234", "2.01"])
+def test_integer_scaled_upgrade_rejects_ambiguous_legacy_real_and_preserves_source(
+    tmp_path, cost_price
+):
+    database = versioned_baseline_fixture(
+        tmp_path / "versioned-invalid-decimal.db",
+        cost_price=cost_price,
+    )
+    before = digest(database)
+    backup = tmp_path / "backup" / "invalid-pre-upgrade.db"
+
+    with pytest.raises(ValueError, match="ambiguous SQLite REAL"):
+        upgrade_database_safely(
+            database,
+            backup_path=backup,
+            confirm_upgrade=True,
+        )
+
+    assert digest(database) == before
+    verify_database_integrity(backup)
+    assert not list(database.parent.glob(".*.stockwise-stage-*.db"))
+
+
+def test_compatible_existing_schema_validates_then_requires_explicit_adoption(tmp_path):
+    database = compatible_unversioned_fixture(tmp_path / "existing.db")
+
+    result = validate_existing_database(database)
+    assert "products" in result.tables
+    assert result.foreign_key_count > 0
+
+    before = digest(database)
+    backup = tmp_path / "backups" / "existing-before-adoption.db"
+    with pytest.raises(MigrationSafetyError, match="confirm_adoption"):
+        adopt_existing_database(database, backup)
+    assert digest(database) == before
+    assert not backup.exists()
+
+    created_backup = adopt_existing_database(
+        database, backup, confirm_adoption=True
+    )
+    assert created_backup == backup.resolve()
+    verify_database_integrity(backup)
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == (
+            "0001_initial",
+        )
+
+
+@pytest.mark.parametrize(
+    "failure_stage",
+    ["staging-copy", "stamping", "staged-validation", "publication", "post-publication"],
+)
+def test_adoption_failures_preserve_original_bytes_and_verified_backup(
+    tmp_path, monkeypatch, failure_stage
+):
+    database = compatible_unversioned_fixture(tmp_path / f"adoption-{failure_stage}.db")
+    original_hash = digest(database)
+    backup = tmp_path / "backups" / f"{failure_stage}.db"
+
+    if failure_stage == "staging-copy":
+        monkeypatch.setattr(
+            migration_safety,
+            "_copy_database",
+            lambda *_args: (_ for _ in ()).throw(RuntimeError("injected staging-copy failure")),
+        )
+    elif failure_stage == "stamping":
+        monkeypatch.setattr(
+            migration_safety,
+            "_run_alembic",
+            lambda *_args: (_ for _ in ()).throw(RuntimeError("injected stamping failure")),
+        )
+    elif failure_stage == "staged-validation":
+        original_integrity_check = migration_safety.verify_database_integrity
+
+        def fail_staged_integrity(path):
+            if ".stockwise-stage-" in path.name:
+                raise BackupError("injected staged integrity-check failure")
+            return original_integrity_check(path)
+
+        monkeypatch.setattr(
+            migration_safety,
+            "verify_database_integrity",
+            fail_staged_integrity,
+        )
+    elif failure_stage == "publication":
+        monkeypatch.setattr(
+            migration_safety.os,
+            "replace",
+            lambda *_args: (_ for _ in ()).throw(OSError("injected publication failure")),
+        )
+    else:
+        original_integrity_check = migration_safety.verify_database_integrity
+        failed = False
+
+        def fail_after_publish(path):
+            nonlocal failed
+            if path.resolve() == database.resolve() and digest(path) != original_hash and not failed:
+                failed = True
+                raise BackupError("injected post-publication verification failure")
+            return original_integrity_check(path)
+
+        monkeypatch.setattr(migration_safety, "verify_database_integrity", fail_after_publish)
+
+    with pytest.raises((RuntimeError, OSError, MigrationSafetyError)):
+        adopt_existing_database(database, backup, confirm_adoption=True)
+
+    assert digest(database) == original_hash
+    verify_database_integrity(database)
+    assert backup.is_file()
+    verify_database_integrity(backup)
+    assert not list(database.parent.glob(".*.stockwise-stage-*.db"))
+    assert not list(database.parent.glob(".*.stockwise-rollback-*.db"))
+
+
+def test_adoption_validation_failure_and_existing_backup_are_non_destructive(tmp_path):
+    database = compatible_unversioned_fixture(tmp_path / "validation-failure.db")
+    with sqlite3.connect(database) as connection:
+        connection.execute("ALTER TABLE products DROP COLUMN updated_at")
+    original_hash = digest(database)
+    backup = tmp_path / "backups" / "must-not-be-created.db"
+    with pytest.raises(SchemaValidationError):
+        adopt_existing_database(database, backup, confirm_adoption=True)
+    assert digest(database) == original_hash
+    assert not backup.exists()
+
+    valid_database = compatible_unversioned_fixture(tmp_path / "existing-backup.db")
+    valid_hash = digest(valid_database)
+    existing_backup = tmp_path / "backups" / "user-file.db"
+    existing_backup.parent.mkdir(parents=True, exist_ok=True)
+    existing_backup.write_bytes(b"user-owned backup bytes")
+    backup_hash = digest(existing_backup)
+    with pytest.raises(BackupError, match="refusing to overwrite"):
+        adopt_existing_database(valid_database, existing_backup, confirm_adoption=True)
+    assert digest(valid_database) == valid_hash
+    assert digest(existing_backup) == backup_hash
+
+
+def test_recovery_failure_retains_exact_rollback_copy_and_reports_its_path(tmp_path, monkeypatch):
+    database = compatible_unversioned_fixture(tmp_path / "recovery-failure.db")
+    original_hash = digest(database)
+    backup = tmp_path / "backups" / "recovery-failure.db"
+    real_replace = migration_safety.os.replace
+    real_verify = migration_safety._verify_adopted_baseline
+    calls = 0
+    verification_calls = 0
+
+    def fail_restore(source, destination):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("injected rollback rename failure")
+        return real_replace(source, destination)
+
+    def fail_post_publish(path):
+        nonlocal verification_calls
+        verification_calls += 1
+        if verification_calls == 1:
+            return real_verify(path)
+        raise SchemaValidationError("injected verification failure before recovery")
+
+    monkeypatch.setattr(migration_safety.os, "replace", fail_restore)
+    monkeypatch.setattr(migration_safety, "_verify_adopted_baseline", fail_post_publish)
+    with pytest.raises(AdoptionRecoveryError, match="rollback copy") as error:
+        adopt_existing_database(database, backup, confirm_adoption=True)
+
+    rollback_files = list(database.parent.glob(".*.stockwise-rollback-*.db"))
+    assert len(rollback_files) == 1
+    assert digest(rollback_files[0]) == original_hash
+    assert str(rollback_files[0]) in str(error.value)
+    verify_database_integrity(rollback_files[0])
+
+
+def test_existing_schema_with_missing_table_is_rejected(tmp_path):
+    database = compatible_unversioned_fixture(tmp_path / "missing-table.db")
+    with sqlite3.connect(database) as connection:
+        connection.execute("PRAGMA foreign_keys=OFF")
+        connection.execute("DROP TABLE sales")
+    with pytest.raises(SchemaValidationError, match="missing schema objects"):
+        validate_existing_database(database)
+
+
+def test_existing_schema_with_missing_column_is_rejected(tmp_path):
+    database = compatible_unversioned_fixture(tmp_path / "missing-column.db")
+    with sqlite3.connect(database) as connection:
+        connection.execute("ALTER TABLE products DROP COLUMN updated_at")
+    with pytest.raises(SchemaValidationError, match="products"):
+        validate_existing_database(database)
+
+
+def test_existing_schema_with_unexpected_check_constraint_is_rejected(tmp_path):
+    database = compatible_unversioned_fixture(tmp_path / "extra-check.db")
+    with sqlite3.connect(database) as connection:
+        create_sql = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='products'"
+        ).fetchone()[0]
+        changed = create_sql.replace(
+            "PRIMARY KEY (id),",
+            "CONSTRAINT ck_unexpected_sku_limit CHECK (length(sku) < 90), PRIMARY KEY (id),",
+        )
+        assert changed != create_sql
+        connection.execute("PRAGMA foreign_keys=OFF")
+        connection.execute("PRAGMA legacy_alter_table=ON")
+        connection.execute("ALTER TABLE products RENAME TO products_previous")
+        connection.execute(changed)
+        connection.execute("DROP TABLE products_previous")
+        connection.execute("CREATE INDEX ix_products_name ON products (name)")
+        connection.execute("CREATE INDEX ix_products_category ON products (category)")
+        connection.execute("CREATE INDEX ix_products_is_active ON products (is_active)")
+    with pytest.raises(SchemaValidationError, match="products"):
+        validate_existing_database(database)
+
+
+def test_existing_database_with_incompatible_version_is_rejected(tmp_path):
+    database = compatible_unversioned_fixture(tmp_path / "unsupported-version.db")
+    with sqlite3.connect(database) as connection:
+        connection.execute("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)")
+        connection.execute("INSERT INTO alembic_version VALUES ('9999_unknown')")
+    with pytest.raises(IncompatibleDatabaseVersionError, match="already has Alembic"):
+        validate_existing_database(database)
+
+
+def test_unexpected_sqlite_user_version_is_rejected(tmp_path):
+    database = compatible_unversioned_fixture(tmp_path / "user-version.db")
+    with sqlite3.connect(database) as connection:
+        connection.execute("PRAGMA user_version=42")
+    with pytest.raises(IncompatibleDatabaseVersionError, match="user_version"):
+        validate_existing_database(database)
+
+
+def test_existing_unversioned_database_requires_explicit_adoption_before_upgrade(tmp_path):
+    database = compatible_unversioned_fixture(tmp_path / "unversioned-upgrade.db")
+    before = digest(database)
+    backup = tmp_path / "backups" / "should-not-exist.db"
+
+    with pytest.raises(IncompatibleDatabaseVersionError, match="explicitly adopt"):
+        upgrade_database_safely(
+            database,
+            backup_path=backup,
+            confirm_upgrade=True,
+        )
+
+    assert digest(database) == before
+    assert not backup.exists()
+
+
+def test_initial_baseline_refuses_destructive_downgrade(tmp_path):
+    from alembic import command
+
+    from backend.app.migration_safety import _alembic_config
+
+    database = tmp_path / "no-destructive-downgrade.db"
+    assert_isolated(database)
+    upgrade_database_safely(database, confirm_upgrade=True)
+    before = digest(database)
+
+    with pytest.raises(RuntimeError, match="cannot be downgraded"):
+        command.downgrade(_alembic_config(database), "0001_initial")
+
+    assert digest(database) == before
+    verify_database_integrity(database)
+
+
+def test_backup_is_integrity_checked_and_never_overwritten(tmp_path):
+    database = tmp_path / "source" / "source.db"
+    upgrade_database_safely(database, confirm_upgrade=True)
+    backup = tmp_path / "external-backups" / "verified.db"
+
+    assert create_verified_backup(database, backup) == backup.resolve()
+    verify_database_integrity(backup)
+    original_backup_digest = digest(backup)
+    with pytest.raises(BackupError, match="refusing to overwrite"):
+        create_verified_backup(database, backup)
+    assert digest(backup) == original_backup_digest
+
+
+def test_failed_staged_migration_preserves_original_and_verified_backup(tmp_path):
+    database = tmp_path / "source" / "versioned.db"
+    upgrade_database_safely(database, confirm_upgrade=True)
+    before = digest(database)
+    backup = tmp_path / "verified-backups" / "pre-upgrade.db"
+
+    def failing_migration(staged_path: Path, _revision: str) -> None:
+        connection = sqlite3.connect(staged_path)
+        try:
+            connection.execute("CREATE TABLE staged_partial_change (id INTEGER PRIMARY KEY)")
+            connection.commit()
+        finally:
+            connection.close()
+        raise RuntimeError("simulated migration failure")
+
+    with pytest.raises(RuntimeError, match="simulated migration failure"):
+        upgrade_database_safely(
+            database,
+            backup_path=backup,
+            confirm_upgrade=True,
+            upgrade_runner=failing_migration,
+        )
+    assert digest(database) == before
+    verify_database_integrity(backup)
+    assert not list(database.parent.glob(".*.stockwise-stage-*.db"))
+
+
+def test_restore_requires_safety_copy_and_restores_verified_backup(tmp_path):
+    database = tmp_path / "destination" / "app.db"
+    upgrade_database_safely(database, confirm_upgrade=True)
+    backup = create_verified_backup(database, tmp_path / "backups" / "good.db")
+    connection = sqlite3.connect(database)
+    try:
+        connection.execute("CREATE TABLE post_backup_change (id INTEGER PRIMARY KEY)")
+        connection.commit()
+    finally:
+        connection.close()
+
+    with pytest.raises(BackupError, match="safety backup"):
+        restore_database(backup, database, confirm_replace=True)
+
+    safety = tmp_path / "backups" / "before-restore.db"
+    assert restore_database(
+        backup,
+        database,
+        confirm_replace=True,
+        safety_backup_path=safety,
+    ) == safety.resolve()
+    verify_database_integrity(database)
+    verify_database_integrity(safety)
+    with sqlite3.connect(database) as connection:
+        assert connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='post_backup_change'"
+        ).fetchone() is None

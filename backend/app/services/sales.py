@@ -2,13 +2,14 @@
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal
 from math import ceil
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
 from backend.app.models import Product, Sale, SaleItem
+from backend.app.money import MAX_INT64, decimal_from_cents, line_total_cents
 from backend.app.schemas.sales import SaleCreate
 from backend.app.services.inventory import (
     InventoryOperation,
@@ -29,18 +30,11 @@ class SalePage:
     total_pages: int
 
 
-CENT = Decimal("0.01")
-
-
 def _utc_naive(value: datetime) -> datetime:
     """Convert an aware timestamp to UTC for SQLite's timezone-naive storage."""
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError("Sale timestamps must include a timezone.")
     return value.astimezone(timezone.utc).replace(tzinfo=None)
-
-
-def _line_total(quantity: Decimal, unit_price: Decimal) -> Decimal:
-    return (quantity * unit_price).quantize(CENT, rounding=ROUND_HALF_UP)
 
 
 def _run_sale_line(
@@ -49,7 +43,7 @@ def _run_sale_line(
     sale_id: int,
     request_line,
     reference: str | None,
-) -> Decimal:
+) -> int:
     # This shared inventory operation updates the balance and inserts an ISSUE
     # movement without committing the sale's outer BEGIN IMMEDIATE transaction.
     inventory_result: InventoryOperation = issue_stock_in_transaction(
@@ -61,7 +55,8 @@ def _run_sale_line(
     )
     movement = inventory_result.movement
     assert movement is not None
-    line_total = _line_total(request_line.quantity, request_line.unit_price)
+    cents = line_total_cents(request_line.quantity, request_line.unit_price)
+    line_total = decimal_from_cents(cents)
     session.add(
         SaleItem(
             sale_id=sale_id,
@@ -75,7 +70,7 @@ def _run_sale_line(
         )
     )
     session.flush()
-    return line_total
+    return cents
 
 
 def record_sale(session: Session, data: SaleCreate) -> Sale:
@@ -91,15 +86,17 @@ def record_sale(session: Session, data: SaleCreate) -> Sale:
         session.add(sale)
         session.flush()
 
-        sale_total = Decimal("0.00")
+        sale_total_cents = 0
         for item in data.items:
-            sale_total += _run_sale_line(
+            sale_total_cents += _run_sale_line(
                 session,
                 sale_id=sale.id,
                 request_line=item,
                 reference=data.reference,
             )
-        sale.total_amount = sale_total
+            if sale_total_cents > MAX_INT64:
+                raise ValueError("Sale total exceeds the supported 64-bit cent range.")
+        sale.total_amount = decimal_from_cents(sale_total_cents)
         session.flush()
         return sale.id
 

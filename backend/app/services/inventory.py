@@ -256,6 +256,7 @@ def receive_stock(
         balance = _get_or_create_balance(session, product_id)
         before = balance.quantity_on_hand
         after = before + quantity
+        _validate_quantity(after, allow_zero=True)
         balance.quantity_on_hand = after
         movement = _new_movement(
             product_id=product_id,

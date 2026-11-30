@@ -8,7 +8,6 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Index,
-    Numeric,
     String,
     UniqueConstraint,
     func,
@@ -16,13 +15,17 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from backend.app.database import Base
+from backend.app.money import MAX_INT64, MAX_PRICE_CENTS, MAX_QUANTITY_MILLI
+from backend.app.scaled_types import MoneyCents, QuantityMilli
 
 
 class Sale(Base):
     __tablename__ = "sales"
     __table_args__ = (
-        CheckConstraint("total_amount >= 0", name="ck_sales_total_nonnegative"),
-        CheckConstraint("total_amount = round(total_amount, 2)", name="ck_sales_total_scale"),
+        CheckConstraint(
+            f"typeof(total_amount_cents) = 'integer' AND total_amount_cents BETWEEN 0 AND {MAX_INT64}",
+            name="ck_sales_total_amount_cents_range",
+        ),
         Index("ix_sales_sold_at_id", "sold_at", "id"),
     )
 
@@ -31,7 +34,7 @@ class Sale(Base):
     # normalize inputs to UTC and serialize responses with a UTC offset.
     sold_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     reference: Mapped[str | None] = mapped_column(String(200), nullable=True)
-    total_amount: Mapped[Decimal] = mapped_column(Numeric(26, 2), nullable=False)
+    total_amount: Mapped[Decimal] = mapped_column("total_amount_cents", MoneyCents(), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, server_default=func.current_timestamp()
     )
@@ -45,17 +48,27 @@ class SaleItem(Base):
     __tablename__ = "sale_items"
     __table_args__ = (
         UniqueConstraint("stock_movement_id", name="uq_sale_items_stock_movement_id"),
-        CheckConstraint("quantity > 0", name="ck_sale_items_quantity_positive"),
-        CheckConstraint("quantity = round(quantity, 3)", name="ck_sale_items_quantity_scale"),
-        CheckConstraint("unit_price >= 0", name="ck_sale_items_unit_price_nonnegative"),
-        CheckConstraint("unit_price = round(unit_price, 2)", name="ck_sale_items_unit_price_scale"),
-        CheckConstraint("line_total >= 0", name="ck_sale_items_line_total_nonnegative"),
-        CheckConstraint("line_total = round(line_total, 2)", name="ck_sale_items_line_total_scale"),
         CheckConstraint(
-            # Quantity and price are scale-checked above. A tiny epsilon before
-            # SQLite ROUND compensates only for binary-float representation at
-            # exact half-cent boundaries, matching Python ROUND_HALF_UP.
-            "line_total = round(quantity * unit_price + 0.000000001, 2)",
+            f"typeof(quantity_milli) = 'integer' AND quantity_milli BETWEEN 1 AND {MAX_QUANTITY_MILLI}",
+            name="ck_sale_items_quantity_milli_range",
+        ),
+        CheckConstraint(
+            f"typeof(unit_price_cents) = 'integer' AND unit_price_cents BETWEEN 0 AND {MAX_PRICE_CENTS}",
+            name="ck_sale_items_unit_price_cents_range",
+        ),
+        CheckConstraint(
+            f"typeof(line_total_cents) = 'integer' AND line_total_cents BETWEEN 0 AND {MAX_INT64}",
+            name="ck_sale_items_line_total_cents_range",
+        ),
+        CheckConstraint(
+            # Split quantity_milli into quotient/remainder before multiplying.
+            # The remainder product is bounded by 999 * MAX_PRICE_CENTS;
+            # CASE checks the final range before evaluating quotient * price.
+            f"CASE WHEN unit_price_cents = 0 THEN line_total_cents = 0 "
+            f"WHEN quantity_milli / 1000 <= ({MAX_INT64} - "
+            "((quantity_milli % 1000) * unit_price_cents + 500) / 1000) / unit_price_cents "
+            "THEN line_total_cents = (quantity_milli / 1000) * unit_price_cents + "
+            "((quantity_milli % 1000) * unit_price_cents + 500) / 1000 ELSE 0 END",
             name="ck_sale_items_line_total_matches_quantity_price",
         ),
         Index("ix_sale_items_sale_id_id", "sale_id", "id"),
@@ -73,8 +86,8 @@ class SaleItem(Base):
     )
     product_sku: Mapped[str] = mapped_column(String(100), nullable=False)
     product_name: Mapped[str] = mapped_column(String(255), nullable=False)
-    quantity: Mapped[Decimal] = mapped_column(Numeric(14, 3), nullable=False)
-    unit_price: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
-    line_total: Mapped[Decimal] = mapped_column(Numeric(24, 2), nullable=False)
+    quantity: Mapped[Decimal] = mapped_column("quantity_milli", QuantityMilli(), nullable=False)
+    unit_price: Mapped[Decimal] = mapped_column("unit_price_cents", MoneyCents(), nullable=False)
+    line_total: Mapped[Decimal] = mapped_column("line_total_cents", MoneyCents(), nullable=False)
 
     sale: Mapped[Sale] = relationship(back_populates="items")

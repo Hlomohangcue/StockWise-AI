@@ -177,7 +177,7 @@ def test_sqlite_rejects_excess_precision_in_movement_columns(
             session.execute(
                 text(
                     "INSERT INTO stock_movements "
-                    "(product_id, movement_type, quantity, quantity_before, quantity_after) "
+                    "(product_id, movement_type, quantity_milli, quantity_before_milli, quantity_after_milli) "
                     "VALUES (:product_id, 'RECEIVE', :quantity, :quantity_before, :quantity_after)"
                 ),
                 {
@@ -193,15 +193,15 @@ def test_sqlite_accepts_valid_three_decimal_movement_values(database):
     with database() as session:
         product = add_product(session)
         movements = [
-            ("1", "0", "1"),
-            ("1.125", "1", "2.125"),
-            ("0.001", "2.125", "2.126"),
+            (1000, 0, 1000),
+            (1125, 1000, 2125),
+            (1, 2125, 2126),
         ]
         for quantity, before, after in movements:
             session.execute(
                 text(
                     "INSERT INTO stock_movements "
-                    "(product_id, movement_type, quantity, quantity_before, quantity_after) "
+                    "(product_id, movement_type, quantity_milli, quantity_before_milli, quantity_after_milli) "
                     "VALUES (:product_id, 'RECEIVE', :quantity, :quantity_before, :quantity_after)"
                 ),
                 {
