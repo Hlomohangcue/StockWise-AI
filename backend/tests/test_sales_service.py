@@ -11,7 +11,7 @@ from backend.app.database import Base, create_database_engine
 from backend.app.models import InventoryBalance, Product, Sale, SaleItem, StockMovement
 from backend.app.schemas.sales import SaleCreate
 from backend.app.services.inventory import InsufficientStockError, receive_stock
-from backend.app.services.sales import record_sale
+from backend.app.services.sales import InactiveProductError, record_sale
 
 
 @pytest.fixture
@@ -143,6 +143,44 @@ def test_insufficient_later_line_rolls_back_all_sale_and_inventory_writes(databa
         assert [balance.quantity_on_hand for balance in balances] == [
             Decimal("5.000"), Decimal("1.000")
         ]
+
+
+def test_inactive_product_rejects_sale_before_any_sale_or_inventory_writes(database):
+    _, factory = database
+    with factory() as session:
+        active_product = make_product(session)
+        inactive_product = make_product(session, "SALES-INACTIVE", active=False)
+        receive_stock(session, product_id=active_product, quantity=Decimal("2.000"))
+        receive_stock(session, product_id=inactive_product, quantity=Decimal("2.000"))
+
+        with pytest.raises(InactiveProductError):
+            record_sale(
+                session,
+                SaleCreate(
+                    items=[
+                        {"product_id": active_product, "quantity": "1.000", "unit_price": "2.00"},
+                        {"product_id": inactive_product, "quantity": "1.000", "unit_price": "2.00"},
+                    ]
+                ),
+            )
+
+    with factory() as session:
+        assert session.scalar(select(func.count()).select_from(Sale)) == 0
+        assert session.scalar(select(func.count()).select_from(SaleItem)) == 0
+        assert session.scalar(
+            select(func.count()).select_from(StockMovement).where(
+                StockMovement.movement_type == "ISSUE"
+            )
+        ) == 0
+        assert session.scalar(select(func.count()).select_from(StockMovement)) == 2
+        balances = {
+            balance.product_id: balance.quantity_on_hand
+            for balance in session.scalars(select(InventoryBalance)).all()
+        }
+        assert balances == {
+            active_product: Decimal("2.000"),
+            inactive_product: Decimal("2.000"),
+        }
 
 
 def test_failed_sale_session_can_be_reused_for_a_valid_sale(database):

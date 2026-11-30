@@ -14,7 +14,13 @@ from backend.app.services.inventory import (
     InventoryTransactionConflictError,
     ProductNotFoundError,
 )
-from backend.app.services.sales import SaleNotFoundError, get_sale, list_sales, record_sale
+from backend.app.services.sales import (
+    InactiveProductError,
+    SaleNotFoundError,
+    get_sale,
+    list_sales,
+    record_sale,
+)
 
 
 router = APIRouter(prefix="/sales", tags=["Sales"])
@@ -35,6 +41,11 @@ def create_sale(
 ) -> SaleResponse:
     try:
         return record_sale(session, data)
+    except InactiveProductError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Inactive products cannot be sold.",
+        ) from None
     except ProductNotFoundError:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found.")
     except (InsufficientStockError, InventoryBusyError, InventoryTransactionConflictError):

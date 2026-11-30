@@ -23,6 +23,10 @@ class SaleNotFoundError(Exception):
     """Raised when a requested sale does not exist."""
 
 
+class InactiveProductError(Exception):
+    """Raised when a new sale contains a product that is no longer active."""
+
+
 @dataclass(frozen=True)
 class SalePage:
     items: list[Sale]
@@ -78,6 +82,15 @@ def record_sale(session: Session, data: SaleCreate) -> Sale:
     sold_at = _utc_naive(data.sold_at) if data.sold_at is not None else datetime.now(timezone.utc).replace(tzinfo=None)
 
     def operation() -> int:
+        products = [
+            session.get(Product, product_id)
+            for product_id in dict.fromkeys(item.product_id for item in data.items)
+        ]
+        if any(product is None for product in products):
+            raise ProductNotFoundError
+        if any(not product.is_active for product in products if product is not None):
+            raise InactiveProductError
+
         sale = Sale(
             sold_at=sold_at,
             reference=data.reference,

@@ -309,27 +309,98 @@ def test_sale_requires_at_least_one_line_and_timezone_aware_sold_at(sales_contex
     ).status_code == 422
 
 
-def test_unknown_product_returns_404_and_inactive_product_can_be_sold(sales_context):
+def test_sale_rejects_line_and_header_totals_over_signed_64_bit_cents(sales_context):
     client, _ = sales_context
+    maximum_quantity = "99999999999.999"
+    maximum_price = "9999999999.99"
+    assert post_sale(
+        client,
+        [{"product_id": 1, "quantity": maximum_quantity, "unit_price": maximum_price}],
+    ).status_code == 422
+
+    large_line = {
+        "product_id": 1,
+        "quantity": "5000000.000",
+        "unit_price": maximum_price,
+    }
+    assert post_sale(client, [large_line, large_line]).status_code == 422
+
+
+def test_unknown_product_returns_404_and_inactive_products_are_rejected_atomically(sales_context):
+    client, factory = sales_context
     unknown = post_sale(
         client,
         [{"product_id": 999, "quantity": "1.000", "unit_price": "2.00"}],
     )
     assert unknown.status_code == 404
 
-    product = create_product(client)
-    receive(client, product["id"], "1.000")
+    active_product = create_product(client)
+    inactive_product = create_product(client, "SALE-API-002")
+    receive(client, active_product["id"], "2.000")
+    receive(client, inactive_product["id"], "2.000")
     assert client.patch(
-        f"/api/v1/products/{product['id']}",
+        f"/api/v1/products/{inactive_product['id']}",
         headers={"Origin": ORIGIN},
         json={"is_active": False},
     ).status_code == 200
-    sale = post_sale(
+
+    rejected_sales = [
+        [{"product_id": inactive_product["id"], "quantity": "1.000", "unit_price": "1.75"}],
+        [
+            {"product_id": active_product["id"], "quantity": "1.000", "unit_price": "2.00"},
+            {"product_id": inactive_product["id"], "quantity": "1.000", "unit_price": "1.75"},
+        ],
+    ]
+    for items in rejected_sales:
+        response = post_sale(client, items)
+        assert response.status_code == 409
+        assert response.json() == {"detail": "Inactive products cannot be sold."}
+
+    with factory() as session:
+        assert session.scalar(select(func.count()).select_from(Sale)) == 0
+        assert session.scalar(select(func.count()).select_from(SaleItem)) == 0
+        assert session.scalar(
+            select(func.count()).select_from(StockMovement).where(
+                StockMovement.movement_type == "ISSUE"
+            )
+        ) == 0
+        assert session.scalar(select(func.count()).select_from(StockMovement)) == 2
+        balances = {
+            balance.product_id: balance.quantity_on_hand
+            for balance in session.scalars(select(InventoryBalance)).all()
+        }
+        assert balances == {
+            active_product["id"]: Decimal("2.000"),
+            inactive_product["id"]: Decimal("2.000"),
+        }
+
+
+def test_historical_sale_remains_readable_after_product_deactivation(sales_context):
+    client, _factory = sales_context
+    product = create_product(client)
+    receive(client, product["id"], "2.000")
+    created = post_sale(
         client,
         [{"product_id": product["id"], "quantity": "1.000", "unit_price": "1.75"}],
     )
-    assert sale.status_code == 201
-    assert sale.json()["items"][0]["unit_price"] == "1.75"
+    assert created.status_code == 201
+    original_sale = created.json()
+    original_item = original_sale["items"][0].copy()
+
+    deactivated = client.patch(
+        f"/api/v1/products/{product['id']}",
+        headers={"Origin": ORIGIN},
+        json={"is_active": False},
+    )
+    assert deactivated.status_code == 200
+
+    detail = client.get(f"/api/v1/sales/{original_sale['id']}")
+    history = client.get("/api/v1/sales")
+    assert detail.status_code == history.status_code == 200
+    assert detail.json() == original_sale
+    assert detail.json()["items"][0] == original_item
+    assert history.json()["total"] == 1
+    assert history.json()["items"][0] == original_sale
 
 
 def test_insufficient_stock_returns_conflict_without_creating_sale(sales_context):
