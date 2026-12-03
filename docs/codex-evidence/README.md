@@ -1,0 +1,39 @@
+# StockWise AI - Build with Codex Challenge Evidence
+
+**Initial evidence capture/review date:** 2026-11-30
+
+**Latest update/reconciliation date:** 2026-12-03
+
+The November 30 date is the original evidence-pack capture/review date, not the date of every underlying project artifact. This pack also records later evidence updates and local commits through December 3, 2026.
+
+This directory is the project's evidence index for the eight Build with Codex Challenge stages: Understand, Plan, Build, Test, Review, Document, Ship, and Automate. It records what can be supported by repository files, Git history, and explicitly identified conversation evidence. It is not a substitute for original prompts, test logs, or release records.
+
+## How to use this pack
+
+- Start with [evidence-register.md](evidence-register.md), then follow the stage links to source descriptions and outstanding work.
+- Each stage report separates artifacts that exist from work that has actually been verified. Source-code tests are not evidence that tests were executed.
+- Preserve original dates and source context. Label user-provided historical details separately from repository-verifiable facts.
+- Do not reconstruct prompts, test outcomes, model names, tool usage, or release results from memory. Mark missing items explicitly and add them only when original evidence is recovered.
+- Never add credentials, access tokens, private customer/employer information, or unrelated personal data. Redact sensitive details in any permitted excerpts while retaining a clear source reference.
+- Update the register when evidence is added. Use only these stage statuses: `VERIFIED`, `PARTIALLY VERIFIED`, `NOT YET VERIFIED`, and `NOT STARTED`. A file existing does not make its stage complete.
+- Apply stage statuses consistently: **VERIFIED** means direct, inspectable evidence supports the stated stage claim; **PARTIALLY VERIFIED** means some claims have direct evidence but material parts remain unsupported or incomplete; **NOT YET VERIFIED** means the evidence needed to support the claim is unavailable or has not been checked; **NOT STARTED** means a source explicitly records that work has not begun, rather than merely lacking evidence.
+- Preserve source artifacts; link to or describe them instead of rewriting them as if they were contemporaneous records. Record the evidence capture date and whether a review was independent or supplied by the project owner.
+
+## Stage reports
+
+1. [Understand](01-understand/architecture-and-codebase-review.md)
+2. [Plan](02-plan/requirements-and-implementation-plan.md)
+3. [Build](03-build/implementation-log.md)
+4. [Test](04-test/test-results.md)
+5. [Review](05-review/code-review-findings.md) and [2026-11-30 follow-up](05-review/inventory-and-documentation-follow-up-2026-11-30.md)
+6. [Document](06-document/documentation-log.md)
+7. [Ship](07-ship/release-evidence.md)
+8. [Automate](08-automate/automation-and-ci-evidence.md)
+
+## Evidence status at initial capture
+
+The November 30 baseline audit is summarized in [05-review/code-review-findings.md](05-review/code-review-findings.md). The original Codex-generated report was supplied by the project owner through conversation and is not archived here as a separate verbatim report artifact. A later same-day follow-up records the current authorization and inactive-product commits, the inventory/documentation audit, and this documentation reconciliation; it does not replace or rewrite the historical baseline.
+
+This pack references repository artifacts, owner-supplied historical reports, and separately identified follow-up inspection; it does not contain recovered ChatGPT/Codex conversation exports, archived raw pytest logs, CI runs, or a release/deployment record. The November 30 test summaries are attributed to the owner-supplied historical report; December 1 and December 3 executions are summarized in the test-results record. T-006a records the December 3 targeted run (156 passed, one existing warning), and T-006b records the separate full backend run (328 passed, one existing warning). T-007 records a previously reported focused `patch_null_unit` result (1 passed, 50 deselected, one existing warning); its execution date was not recorded, its raw log is not archived, and it remains PARTIALLY VERIFIED. Do not infer its date from this pack update or a commit.
+
+Commits `b623c6c0847479d487443ab47eeab101bd1027ed` (Commit 1) and `864fc264432a6993d76c19d0e6c5a046244c31e2` (Commit 2) exist locally on `main`. Their local presence does not establish that either was pushed or deployed. Screenshots and demo recordings were not supplied with the reviewed evidence; their existence or prior capture is not established. Possible recovery sources include original Codex conversations, workshop submission records, and the project's original screenshots or recordings. See the register for stage-by-stage status and recovery needs.
