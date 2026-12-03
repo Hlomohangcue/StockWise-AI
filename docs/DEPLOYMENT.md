@@ -1,6 +1,6 @@
 # Deployment and Operations
 
-**Status:** Operational guidance for the current SQLite migration foundation and intended deployment. No Docker/Compose configuration currently exists in the repository.
+**Status:** Operational guidance for the current SQLite migration foundation and intended deployment. The current working-tree migration chain includes `0008_inventory_movement_actor_required` after `0007_product_unit_immutability`, which follows `0006_sale_actor_attribution`; deploy all three in sequence. No Docker/Compose configuration currently exists in the repository.
 
 ## Target topology
 
@@ -20,17 +20,20 @@ No backend start command is documented in the existing README and no Docker file
 
 ## Phase 1 database operations
 
-The application does not create or migrate tables at startup. Alembic's configured migration chain is linear and currently ends at `0005_staff_lifecycle`:
+The application does not create or migrate tables at startup. Alembic's configured working-tree migration chain is linear and currently ends at `0008_inventory_movement_actor_required`:
 
 1. `0001_initial`
 2. `0002_scaled_integer_values`
 3. `0003_auth_foundation`
 4. `0004_single_owner`
 5. `0005_staff_lifecycle`
+6. `0006_sale_actor_attribution`
+7. `0007_product_unit_immutability`
+8. `0008_inventory_movement_actor_required`
 
-For a fresh database, the explicit `fresh` command applies the full chain to the current Alembic head; do not manually stop after revisions `0001` or `0002`. For an existing database, use only the documented validation/adoption or backed-up upgrade procedure supported for that database's exact baseline. Migration commands and safety rules are documented in [Database and Migration Design](DATABASE.md#implemented-phase-1-migration-operations).
+For a fresh database, the explicit `fresh` command applies the full chain, including `0006_sale_actor_attribution`, its dependent `0007_product_unit_immutability`, and `0008_inventory_movement_actor_required`, to the current Alembic head; do not manually stop after revisions `0001` or `0002`. For an existing database, use only the documented validation/adoption or backed-up upgrade procedure supported for that database's exact baseline. Migration commands and safety rules are documented in [Database and Migration Design](DATABASE.md#implemented-phase-1-migration-operations).
 
-For a fresh installation, choose and record the intended database path, then initialize it explicitly. The command refuses an existing database path and applies the full configured chain, currently ending at `0005_staff_lifecycle`:
+For a fresh installation, choose and record the intended database path, then initialize it explicitly. The command refuses an existing database path and applies the full configured chain through `0008_inventory_movement_actor_required`, after `0007_product_unit_immutability` and `0006_sale_actor_attribution`:
 
 ```powershell
 python -m backend.app.db_migrations fresh --database .\backend\data\stockwise.db --confirm-fresh
@@ -39,6 +42,8 @@ python -m backend.app.db_migrations fresh --database .\backend\data\stockwise.db
 Never run the fresh command against an existing file. For an existing database, stop the application and all SQLite writers, inspect migration status, follow exact validation/adoption, and retain the verified external backup. Adoption refuses SQLite `-wal`, `-shm`, or `-journal` sidecars. The utility requires explicit paths and confirmation flags and never migrates at startup. Revision 0002 stores money as integer lisente and quantities as integer thousandths; signed-64-bit overflow guards apply to line and sale totals. Legacy values not exactly representable in cents/thousandths fail closed without rounding or reinterpretation. The active database has the old SaleItem check and is not a supported adoption baseline; it was not modified or migrated.
 
 This MVP migration workflow assumes one SQLite writer, a local same-filesystem atomic rename, and an operator-run migration. Adoption retains an exact rollback copy through publication and post-publication verification, restores it on ordinary verification failure, and keeps the verified external backup. Abrupt termination can leave a discoverable rollback copy; filesystem/device failure can prevent automatic recovery. Do not run migration commands concurrently with application writes or from multiple replicas.
+
+Revisions 0006–0008 are forward-only; Alembic downgrade refuses automatic reversal. Apply corrections through a subsequent forward migration. Before deployment, verify an external backup and define recovery: restoring it may discard writes made afterward, so stop writers and assess/reconcile that data before restore. See [Database and Migration Design](DATABASE.md#alembic-and-existing-database-adoption) for the policy.
 
 ## Secrets and security
 
