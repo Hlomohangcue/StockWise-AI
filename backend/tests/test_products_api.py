@@ -1,15 +1,24 @@
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
+from threading import Event
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.orm import sessionmaker
 
 from backend.app import main as main_module
 from backend.app.database import Base, create_database_engine, get_db
-from backend.app.models import Product, User
+from backend.app.models import InventoryBalance, Product, StockMovement, User
 from backend.app.security.passwords import hash_password
 from backend.app.security.rate_limit import LoginRateLimiter
+from backend.app.schemas.product import ProductUpdate
+from backend.app.services.inventory import receive_stock, run_inventory_write_transaction
+from backend.app.services.products import (
+    ProductUnitImmutableError,
+    ProductUpdateBusyError,
+    update_product,
+)
 
 
 ORIGIN = "https://stockwise.example.test"
@@ -19,6 +28,7 @@ STAFF_EMAIL = "staff@example.com"
 STAFF_PASSWORD = "staff products password"
 TEMP_STAFF_EMAIL = "temporary-staff@example.com"
 TEMP_STAFF_PASSWORD = "temporary staff password"
+TEST_OWNER_ID = 1
 
 
 @pytest.fixture
@@ -308,6 +318,21 @@ def test_invalid_patch_data_returns_validation_error(client, patch):
     assert response.status_code == 422
 
 
+def test_patch_null_unit_returns_validation_error_without_changing_unit(client, test_database):
+    created = create_product(client).json()
+
+    response = client.patch(
+        f"/api/v1/products/{created['id']}",
+        json={"unit": None},
+    )
+
+    assert response.status_code == 422
+    with test_database() as session:
+        stored = session.get(Product, created["id"])
+        assert stored is not None
+        assert stored.unit == created["unit"]
+
+
 def test_patch_duplicate_sku_returns_conflict(client):
     first = create_product(client).json()
     second = create_product(client, sku="SKU-002").json()
@@ -373,3 +398,298 @@ def test_product_response_prices_are_decimal_compatible(client):
 
     assert response.status_code == 201
     assert response.json()["cost_price"] == "12.30"
+
+
+def test_unit_change_is_allowed_without_balance_or_movement_history(client):
+    product = create_product(client).json()
+
+    response = client.patch(f"/api/v1/products/{product['id']}", json={"unit": "carton"})
+
+    assert response.status_code == 200
+    assert response.json()["unit"] == "carton"
+
+
+@pytest.mark.parametrize("history_state", ["zero_balance", "nonzero_balance", "movement_only", "both"])
+def test_unit_change_is_rejected_when_balance_or_movement_history_exists(
+    client, test_database, history_state
+):
+    product = create_product(client).json()
+    with test_database() as session:
+        if history_state in {"zero_balance", "both"}:
+            session.add(
+                InventoryBalance(
+                    product_id=product["id"], quantity_on_hand=Decimal("0.000")
+                )
+            )
+        elif history_state == "nonzero_balance":
+            session.add(
+                InventoryBalance(
+                    product_id=product["id"], quantity_on_hand=Decimal("1.000")
+                )
+            )
+        if history_state in {"movement_only", "both"}:
+            session.add(
+                StockMovement(
+                    actor_user_id=TEST_OWNER_ID,
+                    product_id=product["id"],
+                    movement_type="RECEIVE",
+                    quantity=Decimal("1.000"),
+                    quantity_before=Decimal("0.000"),
+                    quantity_after=Decimal("1.000"),
+                )
+            )
+        session.commit()
+
+    response = client.patch(
+        f"/api/v1/products/{product['id']}",
+        json={"unit": "carton", "name": "Changed name"},
+    )
+
+    assert response.status_code == 409
+    assert response.json() == {
+        "detail": "Product unit cannot be changed after inventory history exists."
+    }
+    with test_database() as session:
+        stored = session.get(Product, product["id"])
+        assert stored is not None
+        assert stored.unit == product["unit"]
+        assert stored.name == product["name"]
+
+
+@pytest.mark.parametrize(
+    ("movement_type", "quantity_before", "quantity_after", "reason"),
+    [
+        ("RECEIVE", Decimal("0.000"), Decimal("1.000"), None),
+        ("ISSUE", Decimal("1.000"), Decimal("0.000"), None),
+        ("ADJUSTMENT", Decimal("0.000"), Decimal("1.000"), "Count correction"),
+    ],
+)
+def test_any_movement_type_locks_product_unit(
+    client, test_database, movement_type, quantity_before, quantity_after, reason
+):
+    product = create_product(client).json()
+    with test_database() as session:
+        session.add(
+            StockMovement(
+                actor_user_id=TEST_OWNER_ID,
+                product_id=product["id"],
+                movement_type=movement_type,
+                quantity=abs(quantity_after - quantity_before),
+                quantity_before=quantity_before,
+                quantity_after=quantity_after,
+                reason=reason,
+            )
+        )
+        session.commit()
+
+    response = client.patch(
+        f"/api/v1/products/{product['id']}", json={"unit": "carton"}
+    )
+
+    assert response.status_code == 409
+    with test_database() as session:
+        stored = session.get(Product, product["id"])
+        assert stored is not None
+        assert stored.unit == product["unit"]
+
+
+def test_same_unit_and_unrelated_fields_remain_editable_with_inventory_history(
+    client, test_database
+):
+    product = create_product(client).json()
+    with test_database() as session:
+        session.add(
+            InventoryBalance(
+                product_id=product["id"], quantity_on_hand=Decimal("0.000")
+            )
+        )
+        session.commit()
+
+    for payload in (
+        {"unit": product["unit"]},
+        {"name": "Updated tea"},
+        {"description": "Updated description"},
+        {"reorder_level": 9},
+        {"name": "Tea final", "description": "Final description", "reorder_level": 11},
+    ):
+        response = client.patch(f"/api/v1/products/{product['id']}", json=payload)
+        assert response.status_code == 200
+        assert response.json()["unit"] == product["unit"]
+
+    with test_database() as session:
+        stored = session.get(Product, product["id"])
+        assert stored is not None
+        assert stored.unit == product["unit"]
+        assert stored.name == "Tea final"
+        assert stored.description == "Final description"
+        assert stored.reorder_level == 11
+
+
+def test_unlocked_product_accepts_unit_and_other_fields_atomically(client):
+    product = create_product(client).json()
+
+    response = client.patch(
+        f"/api/v1/products/{product['id']}",
+        json={"unit": "carton", "name": "Tea cartons"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["unit"] == "carton"
+    assert response.json()["name"] == "Tea cartons"
+
+
+def test_sqlite_busy_unit_update_returns_safe_conflict(client, monkeypatch):
+    import backend.app.api.v1.products as product_routes
+
+    product = create_product(client).json()
+
+    def busy_update(*_args, **_kwargs):
+        raise ProductUpdateBusyError
+
+    monkeypatch.setattr(product_routes, "update_product", busy_update)
+    response = client.patch(
+        f"/api/v1/products/{product['id']}", json={"unit": "carton"}
+    )
+
+    assert response.status_code == 409
+    assert response.json() == {"detail": "Product is being updated. Retry the request."}
+
+
+def test_inventory_history_wins_concurrent_unit_change_and_trigger_blocks_patch(client, test_database):
+    product = create_product(client).json()
+    inventory_written = Event()
+    release_inventory = Event()
+
+    def write_inventory_then_pause():
+        with test_database() as session:
+            def operation():
+                session.add(
+                    InventoryBalance(
+                        product_id=product["id"], quantity_on_hand=Decimal("1.000")
+                    )
+                )
+                session.add(
+                    StockMovement(
+                        actor_user_id=TEST_OWNER_ID,
+                        product_id=product["id"],
+                        movement_type="RECEIVE",
+                        quantity=Decimal("1.000"),
+                        quantity_before=Decimal("0.000"),
+                        quantity_after=Decimal("1.000"),
+                    )
+                )
+                session.flush()
+                inventory_written.set()
+                assert release_inventory.wait(timeout=5)
+
+            run_inventory_write_transaction(session, operation)
+
+    def attempt_unit_change_during_inventory_write():
+        with test_database() as session:
+            session.connection().exec_driver_sql("PRAGMA busy_timeout=100")
+            try:
+                update_product(
+                    session,
+                    product["id"],
+                    ProductUpdate(unit="carton", name="Should roll back"),
+                )
+            except (ProductUnitImmutableError, ProductUpdateBusyError) as error:
+                return error
+            raise AssertionError("Concurrent unit change unexpectedly succeeded.")
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            inventory_future = executor.submit(write_inventory_then_pause)
+            assert inventory_written.wait(timeout=5)
+            unit_change_future = executor.submit(attempt_unit_change_during_inventory_write)
+            concurrent_error = unit_change_future.result(timeout=5)
+            release_inventory.set()
+            inventory_future.result(timeout=10)
+    finally:
+        release_inventory.set()
+
+    assert isinstance(concurrent_error, ProductUpdateBusyError)
+    response = client.patch(
+        f"/api/v1/products/{product['id']}",
+        json={"unit": "carton", "name": "Should remain unchanged"},
+    )
+    assert response.status_code == 409
+    assert response.json() == {
+        "detail": "Product unit cannot be changed after inventory history exists."
+    }
+    with test_database() as session:
+        stored = session.get(Product, product["id"])
+        assert stored is not None
+        assert stored.unit == product["unit"]
+        assert stored.name == product["name"]
+        assert session.scalar(
+            select(InventoryBalance.quantity_on_hand).where(
+                InventoryBalance.product_id == product["id"]
+            )
+        ) == Decimal("1.000")
+        assert session.scalar(
+            select(StockMovement.id).where(StockMovement.product_id == product["id"])
+        ) is not None
+
+
+def test_product_unit_change_wins_before_inventory_write_and_new_unit_is_used(
+    client, test_database
+):
+    product = create_product(client).json()
+    product_update_executed = Event()
+    release_product_update = Event()
+    inventory_begin_attempted = Event()
+    engine = main_module.engine
+
+    def pause_product_update(_connection, _cursor, statement, _parameters, _context, _many):
+        if statement.lstrip().upper().startswith("UPDATE PRODUCTS"):
+            product_update_executed.set()
+            assert release_product_update.wait(timeout=5)
+
+    def observe_inventory_begin(_connection, _cursor, statement, _parameters, _context, _many):
+        if statement.strip().upper() == "BEGIN IMMEDIATE":
+            inventory_begin_attempted.set()
+
+    event.listen(engine, "after_cursor_execute", pause_product_update)
+    event.listen(engine, "before_cursor_execute", observe_inventory_begin)
+
+    def receive_after_unit_update():
+        with test_database() as session:
+            return receive_stock(
+                session,
+                product_id=product["id"],
+                quantity=Decimal("1.000"),
+                actor_user_id=TEST_OWNER_ID,
+            )
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            patch_future = executor.submit(
+                client.patch,
+                f"/api/v1/products/{product['id']}",
+                json={"unit": "carton"},
+            )
+            assert product_update_executed.wait(timeout=5)
+            inventory_future = executor.submit(receive_after_unit_update)
+            assert inventory_begin_attempted.wait(timeout=5)
+            release_product_update.set()
+            response = patch_future.result(timeout=10)
+            inventory_result = inventory_future.result(timeout=10)
+    finally:
+        release_product_update.set()
+        event.remove(engine, "after_cursor_execute", pause_product_update)
+        event.remove(engine, "before_cursor_execute", observe_inventory_begin)
+
+    assert response.status_code == 200
+    assert response.json()["unit"] == "carton"
+    assert inventory_result.product.unit == "carton"
+    assert inventory_result.quantity_on_hand == Decimal("1.000")
+    with test_database() as session:
+        assert session.scalar(
+            select(Product.unit).where(Product.id == product["id"])
+        ) == "carton"
+        assert session.scalar(
+            select(InventoryBalance.quantity_on_hand).where(
+                InventoryBalance.product_id == product["id"]
+            )
+        ) == Decimal("1.000")

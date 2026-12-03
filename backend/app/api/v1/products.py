@@ -10,6 +10,8 @@ from backend.app.services.authentication import AuthenticatedPrincipal
 from backend.app.services.products import (
     DuplicateSKUError,
     ProductNotFoundError,
+    ProductUnitImmutableError,
+    ProductUpdateBusyError,
     create_product,
     deactivate_product,
     get_product,
@@ -83,6 +85,16 @@ def update_product_endpoint(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found.")
     except DuplicateSKUError:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="A product with this SKU already exists.")
+    except ProductUnitImmutableError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Product unit cannot be changed after inventory history exists.",
+        ) from None
+    except ProductUpdateBusyError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Product is being updated. Retry the request.",
+        ) from None
 
 
 @router.delete("/{product_id}", response_model=ProductResponse)

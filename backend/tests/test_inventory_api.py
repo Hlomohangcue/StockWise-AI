@@ -10,6 +10,7 @@ from backend.app.database import Base, create_database_engine, get_db
 from backend.app.models import InventoryBalance, Product, StockMovement, User
 from backend.app.security.passwords import hash_password
 from backend.app.security.rate_limit import LoginRateLimiter
+from backend.app.services.inventory import InventoryActorRequiredError
 
 
 ORIGIN = "https://stockwise.example.test"
@@ -265,8 +266,134 @@ def test_issue_updates_balance_and_rejects_insufficient_stock(inventory_client):
 
     assert issued.status_code == 201
     assert issued.json()["balance"]["quantity_on_hand"] == "0.000"
+    with main_module.engine.connect() as connection:
+        assert connection.execute(
+            select(StockMovement.actor_user_id).where(
+                StockMovement.movement_type == "ISSUE"
+            )
+        ).scalars().all() == [
+            connection.execute(
+                select(User.id).where(User.email == OWNER_EMAIL)
+            ).scalar_one()
+        ]
     assert rejected.status_code == 409
     assert "internal" not in rejected.json()["detail"].lower()
+
+
+@pytest.mark.parametrize(
+    ("path", "payload", "movement_type", "initial_quantity"),
+    [
+        (
+            "/api/v1/inventory/receive",
+            {"quantity": "1.000"},
+            "RECEIVE",
+            None,
+        ),
+        (
+            "/api/v1/inventory/issue",
+            {"quantity": "1.000"},
+            "ISSUE",
+            "2.000",
+        ),
+        (
+            "/api/v1/inventory/adjustments",
+            {"target_quantity": "1.000", "reason": "Count"},
+            "ADJUSTMENT",
+            "2.000",
+        ),
+    ],
+)
+def test_manual_inventory_operations_record_authenticated_owner(
+    inventory_client, path, payload, movement_type, initial_quantity
+):
+    product = create_product(inventory_client)
+    if initial_quantity is not None:
+        received = inventory_client.post(
+            "/api/v1/inventory/receive",
+            json={"product_id": product["id"], "quantity": initial_quantity},
+        )
+        assert received.status_code == 201
+
+    response = inventory_client.post(
+        path,
+        json={"product_id": product["id"], **payload},
+    )
+
+    assert response.status_code == 201
+    assert "actor_user_id" not in response.json()["movement"]
+    with main_module.engine.connect() as connection:
+        owner_id = connection.execute(
+            select(User.id).where(User.email == OWNER_EMAIL)
+        ).scalar_one()
+        movement = connection.execute(
+            select(StockMovement.actor_user_id, StockMovement.movement_type)
+            .where(StockMovement.product_id == product["id"])
+            .order_by(StockMovement.id.desc())
+            .limit(1)
+        ).one()
+    assert movement == (owner_id, movement_type)
+
+
+@pytest.mark.parametrize(
+    ("path", "payload", "initial_quantity"),
+    [
+        ("/api/v1/inventory/receive", {"quantity": "1.000"}, None),
+        ("/api/v1/inventory/issue", {"quantity": "1.000"}, "2.000"),
+        (
+            "/api/v1/inventory/adjustments",
+            {"target_quantity": "1.000", "reason": "Count"},
+            "2.000",
+        ),
+    ],
+)
+def test_manual_inventory_operations_reject_client_actor_identity(
+    inventory_client, path, payload, initial_quantity
+):
+    product = create_product(inventory_client)
+    if initial_quantity is not None:
+        inventory_client.post(
+            "/api/v1/inventory/receive",
+            json={"product_id": product["id"], "quantity": initial_quantity},
+        )
+
+    with main_module.engine.connect() as connection:
+        before = connection.execute(
+            select(StockMovement.id, StockMovement.actor_user_id)
+            .where(StockMovement.product_id == product["id"])
+            .order_by(StockMovement.id)
+        ).all()
+    response = inventory_client.post(
+        path,
+        json={"product_id": product["id"], **payload, "actor_user_id": 999999},
+    )
+    with main_module.engine.connect() as connection:
+        after = connection.execute(
+            select(StockMovement.id, StockMovement.actor_user_id)
+            .where(StockMovement.product_id == product["id"])
+            .order_by(StockMovement.id)
+        ).all()
+
+    assert response.status_code == 422
+    assert before == after
+
+
+def test_actor_trigger_failure_returns_safe_conflict(inventory_client, monkeypatch):
+    import backend.app.api.v1.inventory as inventory_routes
+
+    def reject_missing_actor(*_args, **_kwargs):
+        raise InventoryActorRequiredError
+
+    monkeypatch.setattr(inventory_routes, "receive_stock", reject_missing_actor)
+    product = create_product(inventory_client)
+    response = inventory_client.post(
+        "/api/v1/inventory/receive",
+        json={"product_id": product["id"], "quantity": "1.000"},
+    )
+
+    assert response.status_code == 409
+    assert response.json() == {
+        "detail": "Inventory movement actor could not be recorded. Retry the operation."
+    }
 
 
 @pytest.mark.parametrize("quantity", ["0", "-1", "0.0001", "100000000000"])
@@ -336,6 +463,60 @@ def test_adjustment_requires_reason_and_nonnegative_target(inventory_client):
     )
 
     assert missing_reason.status_code == blank_reason.status_code == negative.status_code == 422
+
+
+def test_inventory_operations_continue_for_product_with_locked_unit(inventory_client):
+    product = create_product(inventory_client)
+    initial_receive = inventory_client.post(
+        "/api/v1/inventory/receive",
+        json={"product_id": product["id"], "quantity": "2.000"},
+    )
+    assert initial_receive.status_code == 201
+    with main_module.engine.connect() as connection:
+        initial_movement_ids = set(
+            connection.execute(
+            select(StockMovement.id).where(StockMovement.product_id == product["id"])
+            ).scalars().all()
+        )
+
+    rejected_unit_change = inventory_client.patch(
+        f"/api/v1/products/{product['id']}", json={"unit": "each"}
+    )
+    received = inventory_client.post(
+        "/api/v1/inventory/receive",
+        json={"product_id": product["id"], "quantity": "1.000"},
+    )
+    issued = inventory_client.post(
+        "/api/v1/inventory/issue",
+        json={"product_id": product["id"], "quantity": "0.500"},
+    )
+    adjusted = inventory_client.post(
+        "/api/v1/inventory/adjustments",
+        json={"product_id": product["id"], "target_quantity": "2.000", "reason": "Count"},
+    )
+
+    assert rejected_unit_change.status_code == 409
+    assert received.status_code == issued.status_code == adjusted.status_code == 201
+    assert received.json()["balance"]["quantity_on_hand"] == "3.000"
+    assert issued.json()["balance"]["quantity_on_hand"] == "2.500"
+    assert adjusted.json()["balance"]["quantity_on_hand"] == "2.000"
+    with main_module.engine.connect() as connection:
+        product_unit = connection.execute(
+            select(Product.unit).where(Product.id == product["id"])
+        ).scalar_one()
+        movement_ids = set(
+            connection.execute(
+                select(StockMovement.id).where(StockMovement.product_id == product["id"])
+            ).scalars().all()
+        )
+        movement_count = connection.execute(
+            select(func.count()).select_from(StockMovement).where(
+                StockMovement.product_id == product["id"]
+            )
+        ).scalar_one()
+    assert product_unit == product["unit"]
+    assert initial_movement_ids.issubset(movement_ids)
+    assert movement_count == 4
 
 
 def test_movement_history_is_newest_first_filterable_and_paginated(inventory_client):

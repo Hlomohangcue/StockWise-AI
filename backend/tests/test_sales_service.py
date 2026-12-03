@@ -5,13 +5,31 @@ from threading import Event, local
 
 import pytest
 from sqlalchemy import event, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 from backend.app.database import Base, create_database_engine
-from backend.app.models import InventoryBalance, Product, Sale, SaleItem, StockMovement
+from backend.app.models import InventoryBalance, Product, Sale, SaleItem, StockMovement, User
 from backend.app.schemas.sales import SaleCreate
-from backend.app.services.inventory import InsufficientStockError, receive_stock
-from backend.app.services.sales import InactiveProductError, record_sale
+from backend.app.services.inventory import (
+    InsufficientStockError,
+    issue_stock as _issue_stock,
+    receive_stock as _receive_stock,
+)
+from backend.app.services.sales import FutureSaleTimestampError, InactiveProductError, record_sale
+
+
+TEST_ACTOR_ID = 1
+
+
+def receive_stock(session, **kwargs):
+    kwargs.setdefault("actor_user_id", TEST_ACTOR_ID)
+    return _receive_stock(session, **kwargs)
+
+
+def issue_stock(session, **kwargs):
+    kwargs.setdefault("actor_user_id", TEST_ACTOR_ID)
+    return _issue_stock(session, **kwargs)
 
 
 @pytest.fixture
@@ -20,6 +38,22 @@ def database(tmp_path):
     engine = create_database_engine(f"sqlite:///{database_file.as_posix()}")
     Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    with factory() as session:
+        session.add(
+            User(
+                email="owner@sales-service.test",
+                password_hash="$argon2id$test",
+                role="owner",
+            )
+        )
+        session.add(
+            User(
+                email="staff@sales-service.test",
+                password_hash="$argon2id$test",
+                role="staff",
+            )
+        )
+        session.commit()
     try:
         yield engine, factory
     finally:
@@ -45,6 +79,14 @@ def make_product(session, sku="SALES-001", *, active=True):
     return product_id
 
 
+def record_as_owner(session, data):
+    actor_user_id = session.scalar(
+        select(User.id).where(User.email == "owner@sales-service.test")
+    )
+    session.rollback()
+    return record_sale(session, data, actor_user_id=actor_user_id)
+
+
 def test_record_multiline_sale_calculates_decimal_totals_and_utc_time(database):
     _, factory = database
     with factory() as session:
@@ -53,7 +95,7 @@ def test_record_multiline_sale_calculates_decimal_totals_and_utc_time(database):
         receive_stock(session, product_id=first_product, quantity=Decimal("3.000"))
         receive_stock(session, product_id=second_product, quantity=Decimal("2.000"))
 
-        sale = record_sale(
+        sale = record_as_owner(
             session,
             SaleCreate(
                 reference="receipt-17",
@@ -69,6 +111,9 @@ def test_record_multiline_sale_calculates_decimal_totals_and_utc_time(database):
         assert sale.sold_at == datetime(2025, 5, 1, 10, 0)
         assert [item.line_total for item in sale.items] == [Decimal("2.25"), Decimal("1.51")]
         assert sale.total_amount == Decimal("3.76")
+        assert sale.created_by_user_id == session.scalar(
+            select(User.id).where(User.email == "owner@sales-service.test")
+        )
         assert [item.stock_movement_id for item in sale.items] == [
             movement.id for movement in session.scalars(
                 select(StockMovement).where(StockMovement.movement_type == "ISSUE").order_by(StockMovement.id)
@@ -84,7 +129,7 @@ def test_record_sale_defaults_timestamp_and_uses_half_up_line_rounding(database)
         receive_stock(session, product_id=product, quantity=Decimal("2.000"))
         before = datetime.now(timezone.utc).replace(tzinfo=None)
 
-        sale = record_sale(
+        sale = record_as_owner(
             session,
             SaleCreate(items=[{"product_id": product, "quantity": "1.005", "unit_price": "1.01"}]),
         )
@@ -95,12 +140,105 @@ def test_record_sale_defaults_timestamp_and_uses_half_up_line_rounding(database)
         assert sale.total_amount == Decimal("1.02")
 
 
+def test_sale_timestamp_cutoff_accepts_exactly_five_minutes_and_backdated_values(database, monkeypatch):
+    _, factory = database
+    server_now = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+    clock_calls = []
+
+    def fixed_now():
+        clock_calls.append(None)
+        return server_now
+
+    monkeypatch.setattr("backend.app.services.sales._utc_now", fixed_now)
+    with factory() as session:
+        product_id = make_product(session)
+        receive_stock(session, product_id=product_id, quantity=Decimal("3.000"))
+
+        exact_cutoff = record_as_owner(
+            session,
+            SaleCreate(
+                sold_at=server_now + timedelta(minutes=5),
+                items=[{"product_id": product_id, "quantity": "1.000", "unit_price": "2.00"}],
+            ),
+        )
+        backdated = record_as_owner(
+            session,
+            SaleCreate(
+                sold_at=datetime(2020, 1, 1, tzinfo=timezone(timedelta(hours=2))),
+                items=[{"product_id": product_id, "quantity": "1.000", "unit_price": "2.00"}],
+            ),
+        )
+
+        assert exact_cutoff.sold_at == datetime(2026, 12, 1, 10, 5)
+        assert backdated.sold_at == datetime(2019, 12, 31, 22, 0)
+        assert len(clock_calls) == 2
+
+
+def test_sale_timestamp_more_than_five_minutes_ahead_rolls_back_before_writes(database, monkeypatch):
+    _, factory = database
+    server_now = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+    clock_calls = []
+
+    def fixed_now():
+        clock_calls.append(None)
+        return server_now
+
+    monkeypatch.setattr("backend.app.services.sales._utc_now", fixed_now)
+    with factory() as session:
+        product_id = make_product(session)
+        receive_stock(session, product_id=product_id, quantity=Decimal("2.000"))
+        with pytest.raises(FutureSaleTimestampError):
+            record_as_owner(
+                session,
+                SaleCreate(
+                    sold_at=server_now + timedelta(minutes=5, microseconds=1),
+                    items=[{"product_id": product_id, "quantity": "1.000", "unit_price": "2.00"}],
+                ),
+            )
+        assert len(clock_calls) == 1
+
+    with factory() as session:
+        assert session.scalar(select(func.count()).select_from(Sale)) == 0
+        assert session.scalar(select(func.count()).select_from(SaleItem)) == 0
+        assert session.scalar(
+            select(func.count()).select_from(StockMovement).where(
+                StockMovement.movement_type == "ISSUE"
+            )
+        ) == 0
+        assert session.scalar(
+            select(InventoryBalance.quantity_on_hand).where(
+                InventoryBalance.product_id == product_id
+            )
+        ) == Decimal("2.000")
+
+
+def test_omitted_sale_timestamp_uses_single_captured_utc_clock_value(database, monkeypatch):
+    _, factory = database
+    server_now = datetime(2026, 12, 1, 10, 0, 12, 345678, tzinfo=timezone.utc)
+    clock_calls = []
+
+    def fixed_now():
+        clock_calls.append(None)
+        return server_now
+
+    monkeypatch.setattr("backend.app.services.sales._utc_now", fixed_now)
+    with factory() as session:
+        product_id = make_product(session)
+        receive_stock(session, product_id=product_id, quantity=Decimal("1.000"))
+        sale = record_as_owner(
+            session,
+            SaleCreate(items=[{"product_id": product_id, "quantity": "1.000", "unit_price": "2.00"}]),
+        )
+        assert sale.sold_at == datetime(2026, 12, 1, 10, 0, 12, 345678)
+        assert len(clock_calls) == 1
+
+
 def test_sale_sums_line_totals_after_rounding_each_line(database):
     _, factory = database
     with factory() as session:
         product_id = make_product(session)
         receive_stock(session, product_id=product_id, quantity=Decimal("0.003"))
-        sale = record_sale(
+        sale = record_as_owner(
             session,
             SaleCreate(
                 items=[
@@ -125,7 +263,7 @@ def test_insufficient_later_line_rolls_back_all_sale_and_inventory_writes(databa
         receive_stock(session, product_id=second_product, quantity=Decimal("1.000"))
 
         with pytest.raises(InsufficientStockError):
-            record_sale(
+            record_as_owner(
                 session,
                 SaleCreate(
                     items=[
@@ -154,7 +292,7 @@ def test_inactive_product_rejects_sale_before_any_sale_or_inventory_writes(datab
         receive_stock(session, product_id=inactive_product, quantity=Decimal("2.000"))
 
         with pytest.raises(InactiveProductError):
-            record_sale(
+            record_as_owner(
                 session,
                 SaleCreate(
                     items=[
@@ -189,12 +327,12 @@ def test_failed_sale_session_can_be_reused_for_a_valid_sale(database):
         product = make_product(session)
         receive_stock(session, product_id=product, quantity=Decimal("1.000"))
         with pytest.raises(InsufficientStockError):
-            record_sale(
+            record_as_owner(
                 session,
                 SaleCreate(items=[{"product_id": product, "quantity": "2.000", "unit_price": "2.00"}]),
             )
 
-        sale = record_sale(
+        sale = record_as_owner(
             session,
             SaleCreate(items=[{"product_id": product, "quantity": "1.000", "unit_price": "2.00"}]),
         )
@@ -234,7 +372,7 @@ def test_concurrent_sales_serialize_on_distinct_connections_and_cannot_oversell(
         worker_context.label = label
         with factory() as session:
             try:
-                return record_sale(
+                return record_as_owner(
                     session,
                     SaleCreate(
                         items=[{"product_id": product_id, "quantity": "4.000", "unit_price": "2.00"}]
@@ -266,5 +404,101 @@ def test_concurrent_sales_serialize_on_distinct_connections_and_cannot_oversell(
         items = session.scalars(select(SaleItem)).all()
         assert len(movements) == len(items) == 1
         assert items[0].stock_movement_id == movements[0].id
+        assert movements[0].actor_user_id == session.scalar(
+            select(User.id).where(User.email == "owner@sales-service.test")
+        )
         assert movements[0].quantity_before == Decimal("5.000")
         assert movements[0].quantity_after == Decimal("1.000")
+
+
+def test_record_sale_rejects_missing_actor_before_any_writes(database):
+    _, factory = database
+    with factory() as session:
+        product_id = make_product(session)
+        receive_stock(session, product_id=product_id, quantity=Decimal("1.000"))
+        with pytest.raises(ValueError, match="Sale actor is required"):
+            record_sale(
+                session,
+                SaleCreate(items=[{"product_id": product_id, "quantity": "1.000", "unit_price": "2.00"}]),
+                actor_user_id=None,
+            )
+
+    with factory() as session:
+        assert session.scalar(select(func.count()).select_from(Sale)) == 0
+        assert session.scalar(
+            select(InventoryBalance.quantity_on_hand).where(
+                InventoryBalance.product_id == product_id
+            )
+        ) == Decimal("1.000")
+
+
+def test_invalid_actor_foreign_key_rolls_back_sale_and_inventory(database):
+    _, factory = database
+    with factory() as session:
+        product_id = make_product(session)
+        receive_stock(session, product_id=product_id, quantity=Decimal("1.000"))
+        with pytest.raises(IntegrityError):
+            record_sale(
+                session,
+                SaleCreate(items=[{"product_id": product_id, "quantity": "1.000", "unit_price": "2.00"}]),
+                actor_user_id=999999,
+            )
+
+    with factory() as session:
+        assert session.scalar(select(func.count()).select_from(Sale)) == 0
+        assert session.scalar(select(func.count()).select_from(SaleItem)) == 0
+        assert session.scalar(select(func.count()).select_from(StockMovement)) == 1
+        assert session.scalar(
+            select(InventoryBalance.quantity_on_hand).where(
+                InventoryBalance.product_id == product_id
+            )
+        ) == Decimal("1.000")
+
+
+def test_sale_item_trigger_failure_rolls_back_sale_and_inventory(database, monkeypatch):
+    _, factory = database
+    with factory() as session:
+        product_id = make_product(session)
+        receive_stock(session, product_id=product_id, quantity=Decimal("1.000"))
+        other_actor_id = session.scalar(
+            select(User.id).where(User.email == "staff@sales-service.test")
+        )
+
+    import backend.app.services.sales as sales_service
+
+    original_issue = sales_service.issue_stock_in_transaction
+
+    def use_wrong_actor(*args, **kwargs):
+        kwargs["actor_user_id"] = other_actor_id
+        return original_issue(*args, **kwargs)
+
+    monkeypatch.setattr(sales_service, "issue_stock_in_transaction", use_wrong_actor)
+    with factory() as session:
+        with pytest.raises(IntegrityError):
+            record_as_owner(
+                session,
+                SaleCreate(items=[{"product_id": product_id, "quantity": "1.000", "unit_price": "2.00"}]),
+            )
+
+    with factory() as session:
+        assert session.scalar(select(func.count()).select_from(Sale)) == 0
+        assert session.scalar(select(func.count()).select_from(SaleItem)) == 0
+        assert session.scalar(select(func.count()).select_from(StockMovement)) == 1
+        assert session.scalar(
+            select(InventoryBalance.quantity_on_hand).where(
+                InventoryBalance.product_id == product_id
+            )
+        ) == Decimal("1.000")
+
+
+def test_manual_issue_records_actor_attribution(database):
+    _, factory = database
+    with factory() as session:
+        product_id = make_product(session)
+        receive_stock(session, product_id=product_id, quantity=Decimal("1.000"))
+        result = issue_stock(session, product_id=product_id, quantity=Decimal("0.500"))
+        assert result.movement is not None
+        assert result.movement.id is not None
+        movement = session.get(StockMovement, result.movement.id)
+        assert movement is not None
+        assert movement.actor_user_id == TEST_ACTOR_ID

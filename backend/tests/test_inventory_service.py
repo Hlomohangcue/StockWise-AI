@@ -3,27 +3,57 @@ from decimal import Decimal
 from threading import Event, local
 
 import pytest
-from sqlalchemy import event, func, select
+from sqlalchemy import event, func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 from backend.app.database import Base, create_database_engine
-from backend.app.models import InventoryBalance, Product, StockMovement
+from backend.app.models import InventoryBalance, Product, StockMovement, User
 from backend.app.money import MAX_QUANTITY_MILLI
 from backend.app.services.inventory import (
+    InventoryActorRequiredError,
     InventoryBusyError,
     InsufficientStockError,
     InventoryTransactionConflictError,
-    adjust_stock,
-    issue_stock,
-    receive_stock,
+    adjust_stock as _adjust_stock,
+    issue_stock as _issue_stock,
+    receive_stock as _receive_stock,
+    run_inventory_write_transaction,
 )
+
+TEST_ACTOR_ID = 1
+
+
+def receive_stock(session, **kwargs):
+    kwargs.setdefault("actor_user_id", TEST_ACTOR_ID)
+    return _receive_stock(session, **kwargs)
+
+
+def issue_stock(session, **kwargs):
+    kwargs.setdefault("actor_user_id", TEST_ACTOR_ID)
+    return _issue_stock(session, **kwargs)
+
+
+def adjust_stock(session, **kwargs):
+    kwargs.setdefault("actor_user_id", TEST_ACTOR_ID)
+    return _adjust_stock(session, **kwargs)
+
+
 @pytest.fixture
 def database(tmp_path):
     database_file = tmp_path / "inventory-service" / "test.db"
     engine = create_database_engine(f"sqlite:///{database_file.as_posix()}")
     Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    with factory() as session:
+        session.add(
+            User(
+                email="owner@inventory-service.test",
+                password_hash="$argon2id$test",
+                role="owner",
+            )
+        )
+        session.commit()
     try:
         yield engine, factory
     finally:
@@ -211,6 +241,28 @@ def test_movement_insert_failure_rolls_back_balance_creation(database):
         assert session.scalar(select(func.count()).select_from(StockMovement)) == 0
 
 
+def test_actor_trigger_failure_maps_to_domain_error_and_rolls_back(database):
+    _, factory = database
+    with factory() as session:
+        product_id = make_product(session)
+        with pytest.raises(InventoryActorRequiredError):
+            run_inventory_write_transaction(
+                session,
+                lambda: session.execute(
+                    text(
+                        "INSERT INTO stock_movements "
+                        "(actor_user_id,product_id,movement_type,quantity_milli,"
+                        "quantity_before_milli,quantity_after_milli) "
+                        "VALUES (NULL,:product_id,'RECEIVE',1000,0,1000)"
+                    ),
+                    {"product_id": product_id},
+                ),
+            )
+
+    with factory() as session:
+        assert session.scalar(select(func.count()).select_from(StockMovement)) == 0
+
+
 def test_balance_update_failure_rolls_back_movement_insert(database):
     engine, factory = database
     with factory() as session:
@@ -376,3 +428,40 @@ def test_preexisting_session_transaction_is_rolled_back_instead_of_nested(databa
 
         assert not session.in_transaction()
         assert session.scalar(select(func.count()).select_from(StockMovement)) == 0
+
+
+@pytest.mark.parametrize("operation", ["receive", "issue", "adjust"])
+def test_inventory_services_reject_missing_actor_before_writes(database, operation):
+    _, factory = database
+    with factory() as session:
+        product_id = make_product(session)
+        if operation != "receive":
+            receive_stock(session, product_id=product_id, quantity=Decimal("2.000"))
+
+        with pytest.raises(InventoryActorRequiredError):
+            if operation == "receive":
+                _receive_stock(
+                    session,
+                    product_id=product_id,
+                    quantity=Decimal("1.000"),
+                    actor_user_id=None,
+                )
+            elif operation == "issue":
+                _issue_stock(
+                    session,
+                    product_id=product_id,
+                    quantity=Decimal("1.000"),
+                    actor_user_id=None,
+                )
+            else:
+                _adjust_stock(
+                    session,
+                    product_id=product_id,
+                    target_quantity=Decimal("1.000"),
+                    reason="Count",
+                    actor_user_id=None,
+                )
+
+        assert session.scalar(select(func.count()).select_from(StockMovement)) == (
+            0 if operation == "receive" else 1
+        )

@@ -12,10 +12,11 @@ from math import ceil
 from typing import Callable, TypeVar
 
 from sqlalchemy import func, select
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from backend.app.models import InventoryBalance, Product, StockMovement
+from backend.app.models.stock_movement import STOCK_MOVEMENT_ACTOR_REQUIRED_ERROR
 
 
 class ProductNotFoundError(Exception):
@@ -32,6 +33,10 @@ class InventoryBusyError(Exception):
 
 class InventoryTransactionConflictError(Exception):
     """Raised if a caller tries to nest an inventory write transaction."""
+
+
+class InventoryActorRequiredError(Exception):
+    """Raised when a new inventory movement cannot be attributed to an actor."""
 
 
 @dataclass(frozen=True)
@@ -125,9 +130,20 @@ def run_inventory_write_transaction(session: Session, operation: Callable[[], T]
         if _is_sqlite_busy(error):
             raise InventoryBusyError from error
         raise
+    except IntegrityError as error:
+        session.rollback()
+        if str(error.orig) == STOCK_MOVEMENT_ACTOR_REQUIRED_ERROR:
+            raise InventoryActorRequiredError from error
+        raise
     except BaseException:
         session.rollback()
         raise
+
+
+def _require_actor(actor_user_id: int | None) -> int:
+    if actor_user_id is None:
+        raise InventoryActorRequiredError
+    return actor_user_id
 
 
 def _get_product(session: Session, product_id: int) -> Product:
@@ -157,6 +173,7 @@ def _new_movement(
     after: Decimal,
     reason: str | None,
     reference: str | None,
+    actor_user_id: int,
 ) -> StockMovement:
     movement = StockMovement(
         product_id=product_id,
@@ -166,6 +183,7 @@ def _new_movement(
         quantity_after=after,
         reason=reason,
         reference=reference,
+        actor_user_id=actor_user_id,
     )
     return movement
 
@@ -203,6 +221,7 @@ def issue_stock_in_transaction(
     quantity: Decimal,
     reason: str | None = None,
     reference: str | None = None,
+    actor_user_id: int | None = None,
 ) -> InventoryOperation:
     """Issue stock inside a caller-owned inventory write transaction.
 
@@ -213,6 +232,7 @@ def issue_stock_in_transaction(
     if not session.in_transaction():
         raise RuntimeError("A caller-owned inventory write transaction is required.")
 
+    actor_user_id = _require_actor(actor_user_id)
     _validate_quantity(quantity)
     product = _get_product(session, product_id)
     balance = session.scalar(
@@ -236,6 +256,7 @@ def issue_stock_in_transaction(
         after=after,
         reason=reason,
         reference=reference,
+        actor_user_id=actor_user_id,
     )
     session.add(movement)
     return InventoryOperation(_product_info(product), after, _movement_record(session, movement))
@@ -248,7 +269,9 @@ def receive_stock(
     quantity: Decimal,
     reason: str | None = None,
     reference: str | None = None,
+    actor_user_id: int | None = None,
 ) -> InventoryOperation:
+    actor_user_id = _require_actor(actor_user_id)
     _validate_quantity(quantity)
 
     def operation() -> InventoryOperation:
@@ -266,6 +289,7 @@ def receive_stock(
             after=after,
             reason=reason,
             reference=reference,
+            actor_user_id=actor_user_id,
         )
         session.add(movement)
         return InventoryOperation(_product_info(product), after, _movement_record(session, movement))
@@ -280,7 +304,9 @@ def issue_stock(
     quantity: Decimal,
     reason: str | None = None,
     reference: str | None = None,
+    actor_user_id: int | None = None,
 ) -> InventoryOperation:
+    actor_user_id = _require_actor(actor_user_id)
     _validate_quantity(quantity)
 
     return run_inventory_write_transaction(
@@ -291,6 +317,7 @@ def issue_stock(
             quantity=quantity,
             reason=reason,
             reference=reference,
+            actor_user_id=actor_user_id,
         ),
     )
 
@@ -302,7 +329,9 @@ def adjust_stock(
     target_quantity: Decimal,
     reason: str,
     reference: str | None = None,
+    actor_user_id: int | None = None,
 ) -> InventoryOperation:
+    actor_user_id = _require_actor(actor_user_id)
     _validate_quantity(target_quantity, allow_zero=True)
     if not reason or not reason.strip():
         raise ValueError("An adjustment reason is required.")
@@ -329,6 +358,7 @@ def adjust_stock(
             after=target_quantity,
             reason=reason,
             reference=reference,
+            actor_user_id=actor_user_id,
         )
         session.add(movement)
         return InventoryOperation(

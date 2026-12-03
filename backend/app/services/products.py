@@ -2,11 +2,13 @@
 
 from math import ceil
 
-from sqlalchemy import func, select
-from sqlalchemy.exc import IntegrityError
+import sqlite3
+
+from sqlalchemy import exists, func, select
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
-from backend.app.models import Product
+from backend.app.models import InventoryBalance, Product, StockMovement
 from backend.app.schemas.product import ProductCreate, ProductUpdate
 
 
@@ -18,12 +20,29 @@ class ProductNotFoundError(Exception):
     """Raised when a requested product does not exist."""
 
 
+class ProductUnitImmutableError(Exception):
+    """Raised when inventory history prevents changing a product's unit."""
+
+
+class ProductUpdateBusyError(Exception):
+    """Raised when a concurrent SQLite write prevents a product update."""
+
+
 def _translate_integrity_error(error: IntegrityError) -> None:
     """Translate only SKU uniqueness failures into a domain error."""
     message = str(error.orig).lower()
     if "products.sku" in message or "uq_products_sku" in message:
         raise DuplicateSKUError from error
     raise error
+
+
+def _is_sqlite_busy(error: OperationalError) -> bool:
+    original = error.orig
+    code = getattr(original, "sqlite_errorcode", None)
+    if code is not None and code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        return True
+    message = str(original).lower()
+    return "database is locked" in message or "database is busy" in message or "database table is locked" in message
 
 
 def create_product(session: Session, data: ProductCreate) -> Product:
@@ -68,13 +87,37 @@ def get_product(session: Session, product_id: int) -> Product:
 
 def update_product(session: Session, product_id: int, data: ProductUpdate) -> Product:
     product = get_product(session, product_id)
-    for field_name, value in data.model_dump(exclude_unset=True).items():
+    updates = data.model_dump(exclude_unset=True)
+    unit_change_requested = "unit" in updates and updates["unit"] != product.unit
+    if unit_change_requested:
+        has_balance = bool(
+            session.scalar(
+                select(exists().where(InventoryBalance.product_id == product_id))
+            )
+        )
+        has_movement = bool(
+            session.scalar(
+                select(exists().where(StockMovement.product_id == product_id))
+            )
+        )
+        if has_balance or has_movement:
+            session.rollback()
+            raise ProductUnitImmutableError
+
+    for field_name, value in updates.items():
         setattr(product, field_name, value)
     try:
         session.commit()
     except IntegrityError as error:
         session.rollback()
+        if "product unit immutable after inventory history" in str(error.orig).lower():
+            raise ProductUnitImmutableError from error
         _translate_integrity_error(error)
+    except OperationalError as error:
+        session.rollback()
+        if unit_change_requested and _is_sqlite_busy(error):
+            raise ProductUpdateBusyError from error
+        raise
     session.refresh(product)
     return product
 

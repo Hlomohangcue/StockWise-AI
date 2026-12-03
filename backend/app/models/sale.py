@@ -5,11 +5,13 @@ from decimal import Decimal
 
 from sqlalchemy import (
     CheckConstraint,
+    DDL,
     DateTime,
     ForeignKey,
     Index,
     String,
     UniqueConstraint,
+    event,
     func,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -30,6 +32,15 @@ class Sale(Base):
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    created_by_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey(
+            "users.id",
+            ondelete="RESTRICT",
+            name="fk_sales_created_by_user_id_users",
+        ),
+        nullable=True,
+        index=True,
+    )
     # SQLite stores UTC as a timezone-naive timestamp; service and schemas
     # normalize inputs to UTC and serialize responses with a UTC offset.
     sold_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
@@ -91,3 +102,86 @@ class SaleItem(Base):
     line_total: Mapped[Decimal] = mapped_column("line_total_cents", MoneyCents(), nullable=False)
 
     sale: Mapped[Sale] = relationship(back_populates="items")
+
+
+event.listen(
+    Sale.__table__,
+    "after_create",
+    DDL(
+        """CREATE TRIGGER trg_sales_require_actor_before_insert
+        BEFORE INSERT ON sales
+        WHEN NEW.created_by_user_id IS NULL
+        BEGIN
+            SELECT RAISE(ABORT, 'new sales require created_by_user_id');
+        END"""
+    ).execute_if(dialect="sqlite"),
+)
+event.listen(
+    Sale.__table__,
+    "after_create",
+    DDL(
+        """CREATE TRIGGER trg_sales_actor_immutable
+        BEFORE UPDATE OF created_by_user_id ON sales
+        WHEN NEW.created_by_user_id IS NOT OLD.created_by_user_id
+        BEGIN
+            SELECT RAISE(ABORT, 'sale actor is immutable');
+        END"""
+    ).execute_if(dialect="sqlite"),
+)
+event.listen(
+    SaleItem.__table__,
+    "after_create",
+    DDL(
+        """CREATE TRIGGER trg_sale_items_validate_actor_before_insert
+        BEFORE INSERT ON sale_items
+        WHEN NOT EXISTS (
+            SELECT 1
+            FROM sales AS s
+            JOIN stock_movements AS m ON m.id = NEW.stock_movement_id
+            WHERE s.id = NEW.sale_id
+              AND s.created_by_user_id IS NOT NULL
+              AND m.movement_type = 'ISSUE'
+              AND m.actor_user_id IS NOT NULL
+              AND m.actor_user_id = s.created_by_user_id
+              AND m.product_id = NEW.product_id
+              AND m.quantity_milli = NEW.quantity_milli
+        )
+        BEGIN
+            SELECT RAISE(ABORT, 'sale item requires a matching attributed ISSUE');
+        END"""
+    ).execute_if(dialect="sqlite"),
+)
+event.listen(
+    SaleItem.__table__,
+    "after_create",
+    DDL(
+        """CREATE TRIGGER trg_sale_items_validate_actor_before_update
+        BEFORE UPDATE OF sale_id, stock_movement_id, product_id, quantity_milli ON sale_items
+        WHEN NOT EXISTS (
+            SELECT 1
+            FROM sales AS s
+            JOIN stock_movements AS m ON m.id = NEW.stock_movement_id
+            WHERE s.id = NEW.sale_id
+              AND s.created_by_user_id IS NOT NULL
+              AND m.movement_type = 'ISSUE'
+              AND m.actor_user_id IS NOT NULL
+              AND m.actor_user_id = s.created_by_user_id
+              AND m.product_id = NEW.product_id
+              AND m.quantity_milli = NEW.quantity_milli
+        )
+        BEGIN
+            SELECT RAISE(ABORT, 'sale item association must retain a matching ISSUE');
+        END"""
+    ).execute_if(dialect="sqlite"),
+)
+event.listen(
+    SaleItem.__table__,
+    "after_create",
+    DDL(
+        """CREATE TRIGGER trg_sale_items_prevent_delete
+        BEFORE DELETE ON sale_items
+        BEGIN
+            SELECT RAISE(ABORT, 'sale item associations are immutable');
+        END"""
+    ).execute_if(dialect="sqlite"),
+)

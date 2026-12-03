@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
@@ -151,6 +151,37 @@ def test_sales_creation_requires_owner_and_trusted_origin(sales_context):
     assert owner_sale.status_code == 201
     with factory() as session:
         assert session.scalar(select(func.count()).select_from(Sale)) == 1
+        owner_id = session.scalar(select(User.id).where(User.email == OWNER_EMAIL))
+        sale = session.scalar(select(Sale))
+        assert sale is not None
+        assert sale.created_by_user_id == owner_id
+
+
+def test_client_cannot_supply_or_override_sale_actor(sales_context):
+    client, factory = sales_context
+    product = create_product(client)
+    receive(client, product["id"], "1.000")
+
+    response = client.post(
+        "/api/v1/sales",
+        headers={"Origin": ORIGIN},
+        json={
+            "items": [
+                {"product_id": product["id"], "quantity": "1.000", "unit_price": "2.00"}
+            ],
+            "created_by_user_id": 999999,
+        },
+    )
+
+    assert response.status_code == 422
+    with factory() as session:
+        assert session.scalar(select(func.count()).select_from(Sale)) == 0
+        assert session.scalar(select(func.count()).select_from(SaleItem)) == 0
+        assert session.scalar(
+            select(func.count()).select_from(StockMovement).where(
+                StockMovement.movement_type == "ISSUE"
+            )
+        ) == 0
 
 
 def test_sales_creation_rejects_cross_site_request_without_mutating_inventory(sales_context):
@@ -273,7 +304,12 @@ def test_create_multiline_sale_records_actual_prices_and_linked_issue_movements(
             select(StockMovement).where(StockMovement.movement_type == "ISSUE").order_by(StockMovement.id)
         ).all()
         items = session.scalars(select(SaleItem).order_by(SaleItem.id)).all()
+        owner_id = session.scalar(select(User.id).where(User.email == OWNER_EMAIL))
+        sale = session.scalar(select(Sale))
+        assert sale is not None
+        assert sale.created_by_user_id == owner_id
         assert len(movements) == len(items) == 2
+        assert [movement.actor_user_id for movement in movements] == [owner_id, owner_id]
         assert [item.stock_movement_id for item in items] == [movement.id for movement in movements]
         assert [(movement.quantity_before, movement.quantity_after) for movement in movements] == [
             (Decimal("3.000"), Decimal("1.875")),
@@ -307,6 +343,48 @@ def test_sale_requires_at_least_one_line_and_timezone_aware_sold_at(sales_contex
         [{"product_id": 1, "quantity": "1.000", "unit_price": "1.00"}],
         sold_at="2025-05-01T12:00:00",
     ).status_code == 422
+
+
+def test_sale_future_timestamp_cutoff_is_enforced_before_mutation(sales_context, monkeypatch):
+    client, factory = sales_context
+    import backend.app.services.sales as sales_service
+
+    server_now = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(sales_service, "_utc_now", lambda: server_now)
+    product = create_product(client)
+    receive(client, product["id"], "2.000")
+    items = [{"product_id": product["id"], "quantity": "1.000", "unit_price": "2.00"}]
+
+    accepted = post_sale(
+        client,
+        items,
+        sold_at=(server_now + timedelta(minutes=5)).isoformat(),
+    )
+    assert accepted.status_code == 201
+    assert accepted.json()["sold_at"] == "2026-12-01T10:05:00Z"
+
+    rejected = post_sale(
+        client,
+        items,
+        sold_at=(server_now + timedelta(minutes=5, microseconds=1)).isoformat(),
+    )
+    assert rejected.status_code == 422
+    assert rejected.json() == {
+        "detail": "Sale timestamps cannot be more than five minutes in the future."
+    }
+    with factory() as session:
+        assert session.scalar(select(func.count()).select_from(Sale)) == 1
+        assert session.scalar(select(func.count()).select_from(SaleItem)) == 1
+        assert session.scalar(
+            select(func.count()).select_from(StockMovement).where(
+                StockMovement.movement_type == "ISSUE"
+            )
+        ) == 1
+        assert session.scalar(
+            select(InventoryBalance.quantity_on_hand).where(
+                InventoryBalance.product_id == product["id"]
+            )
+        ) == Decimal("1.000")
 
 
 def test_sale_rejects_line_and_header_totals_over_signed_64_bit_cents(sales_context):

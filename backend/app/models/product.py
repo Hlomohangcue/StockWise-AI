@@ -3,7 +3,18 @@
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import Boolean, CheckConstraint, DateTime, Integer, String, Text, UniqueConstraint, func
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    DDL,
+    DateTime,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    event,
+    func,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from backend.app.database import Base
@@ -52,3 +63,21 @@ class Product(Base):
         server_default=func.current_timestamp(),
         onupdate=func.current_timestamp(),
     )
+
+
+event.listen(
+    Base.metadata,
+    "after_create",
+    DDL(
+        """CREATE TRIGGER trg_products_unit_immutable_after_inventory_history
+        BEFORE UPDATE OF unit ON products
+        WHEN NEW.unit IS NOT OLD.unit
+          AND (
+            EXISTS (SELECT 1 FROM inventory_balances WHERE product_id = OLD.id)
+            OR EXISTS (SELECT 1 FROM stock_movements WHERE product_id = OLD.id)
+          )
+        BEGIN
+            SELECT RAISE(ABORT, 'product unit immutable after inventory history');
+        END"""
+    ).execute_if(dialect="sqlite"),
+)

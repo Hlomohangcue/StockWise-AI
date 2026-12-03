@@ -6,7 +6,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 from backend.app.database import Base, create_database_engine
-from backend.app.models import InventoryBalance, Product, StockMovement
+from backend.app.models import InventoryBalance, Product, StockMovement, User
+
+
+TEST_ACTOR_ID = 1
 
 
 @pytest.fixture
@@ -15,6 +18,15 @@ def database(tmp_path):
     engine = create_database_engine(f"sqlite:///{database_file.as_posix()}")
     Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    with factory() as session:
+        session.add(
+            User(
+                email="owner@inventory-models.test",
+                password_hash="$argon2id$test",
+                role="owner",
+            )
+        )
+        session.commit()
     try:
         yield factory
     finally:
@@ -71,6 +83,7 @@ def test_stock_movement_requires_positive_quantity(database, quantity):
         product = add_product(session)
         session.add(
             StockMovement(
+                actor_user_id=TEST_ACTOR_ID,
                 product_id=product.id,
                 movement_type="RECEIVE",
                 quantity=quantity,
@@ -91,6 +104,7 @@ def test_stock_movement_rejects_negative_before_or_after(database, before, after
         product = add_product(session)
         session.add(
             StockMovement(
+                actor_user_id=TEST_ACTOR_ID,
                 product_id=product.id,
                 movement_type="RECEIVE",
                 quantity=Decimal("1.000"),
@@ -106,6 +120,7 @@ def test_stock_movement_enforces_product_foreign_key(database):
     with database() as session:
         session.add(
             StockMovement(
+                actor_user_id=TEST_ACTOR_ID,
                 product_id=999,
                 movement_type="RECEIVE",
                 quantity=Decimal("1.000"),
@@ -130,6 +145,7 @@ def test_stock_movement_rejects_invalid_type_arithmetic(database, movement_type,
         product = add_product(session)
         session.add(
             StockMovement(
+                actor_user_id=TEST_ACTOR_ID,
                 product_id=product.id,
                 movement_type=movement_type,
                 quantity=quantity,
@@ -147,6 +163,7 @@ def test_stock_movement_rejects_noop_adjustment(database):
         product = add_product(session)
         session.add(
             StockMovement(
+                actor_user_id=TEST_ACTOR_ID,
                 product_id=product.id,
                 movement_type="ADJUSTMENT",
                 quantity=Decimal("0.001"),
@@ -177,10 +194,11 @@ def test_sqlite_rejects_excess_precision_in_movement_columns(
             session.execute(
                 text(
                     "INSERT INTO stock_movements "
-                    "(product_id, movement_type, quantity_milli, quantity_before_milli, quantity_after_milli) "
-                    "VALUES (:product_id, 'RECEIVE', :quantity, :quantity_before, :quantity_after)"
+                    "(actor_user_id, product_id, movement_type, quantity_milli, quantity_before_milli, quantity_after_milli) "
+                    "VALUES (:actor_user_id, :product_id, 'RECEIVE', :quantity, :quantity_before, :quantity_after)"
                 ),
                 {
+                    "actor_user_id": TEST_ACTOR_ID,
                     "product_id": product.id,
                     "quantity": quantity,
                     "quantity_before": quantity_before,
@@ -201,10 +219,11 @@ def test_sqlite_accepts_valid_three_decimal_movement_values(database):
             session.execute(
                 text(
                     "INSERT INTO stock_movements "
-                    "(product_id, movement_type, quantity_milli, quantity_before_milli, quantity_after_milli) "
-                    "VALUES (:product_id, 'RECEIVE', :quantity, :quantity_before, :quantity_after)"
+                    "(actor_user_id, product_id, movement_type, quantity_milli, quantity_before_milli, quantity_after_milli) "
+                    "VALUES (:actor_user_id, :product_id, 'RECEIVE', :quantity, :quantity_before, :quantity_after)"
                 ),
                 {
+                    "actor_user_id": TEST_ACTOR_ID,
                     "product_id": product.id,
                     "quantity": quantity,
                     "quantity_before": before,
@@ -221,6 +240,7 @@ def test_stock_movement_rejects_unknown_movement_type(database):
         product = add_product(session)
         session.add(
             StockMovement(
+                actor_user_id=TEST_ACTOR_ID,
                 product_id=product.id,
                 movement_type="TRANSFER",
                 quantity=Decimal("1.000"),
@@ -237,6 +257,7 @@ def test_adjustment_movement_requires_reason(database):
         product = add_product(session)
         session.add(
             StockMovement(
+                actor_user_id=TEST_ACTOR_ID,
                 product_id=product.id,
                 movement_type="ADJUSTMENT",
                 quantity=Decimal("1.000"),
@@ -246,3 +267,26 @@ def test_adjustment_movement_requires_reason(database):
         )
         with pytest.raises(IntegrityError):
             session.commit()
+
+
+def test_stock_movement_insert_requires_actor_and_accepts_attributed_insert(database):
+    with database() as session:
+        product = add_product(session)
+        insert = text(
+            "INSERT INTO stock_movements "
+            "(actor_user_id, product_id, movement_type, quantity_milli, "
+            "quantity_before_milli, quantity_after_milli) "
+            "VALUES (:actor_user_id, :product_id, 'RECEIVE', 1000, 0, 1000)"
+        )
+
+        with pytest.raises(IntegrityError, match="stock movement actor required"):
+            session.execute(
+                insert,
+                {"actor_user_id": None, "product_id": product.id},
+            )
+        session.rollback()
+        session.execute(
+            insert,
+            {"actor_user_id": TEST_ACTOR_ID, "product_id": product.id},
+        )
+        session.commit()

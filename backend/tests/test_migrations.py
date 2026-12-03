@@ -31,7 +31,7 @@ from backend.app.migration_safety import (
     verify_database_integrity,
     _canonical_sql,
 )
-from backend.app.models import Product, Sale, SaleItem, StockMovement
+from backend.app.models import InventoryBalance, Product, Sale, SaleItem, StockMovement, User
 
 
 ACTIVE_DATABASE = (Path(__file__).resolve().parents[1] / "data" / "stockwise.db").resolve()
@@ -97,7 +97,7 @@ def test_fresh_database_is_created_by_alembic_baseline(tmp_path):
             "alembic_version",
         }
         assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == (
-            "0005_staff_lifecycle",
+            "0008_inventory_movement_actor_required",
         )
     verify_database_integrity(database)
 
@@ -117,6 +117,86 @@ def test_migration_schema_matches_model_schema_objects(tmp_path):
         }
     expected = model_schema_objects()
     assert migration_objects == expected
+
+
+def test_product_unit_immutability_migration_preserves_history_and_installs_trigger(tmp_path):
+    database = tmp_path / "product-unit-immutability.db"
+    assert_isolated(database)
+    _run_alembic(database, "upgrade", "0006_sale_actor_attribution")
+
+    with sqlite3.connect(database) as connection:
+        connection.executemany(
+            "INSERT INTO products "
+            "(sku,name,unit,cost_price_cents,selling_price_cents,reorder_level,safety_stock,lead_time_days) "
+            "VALUES (?, ?, 'kg', 100, 200, 0, 0, 0)",
+            [(f"UNIT-{index}", f"Product {index}") for index in range(1, 5)],
+        )
+        connection.execute(
+            "INSERT INTO inventory_balances (product_id, quantity_on_hand_milli) VALUES (2, 0)"
+        )
+        connection.execute(
+            "INSERT INTO inventory_balances (product_id, quantity_on_hand_milli) VALUES (4, 1500)"
+        )
+        connection.executemany(
+            "INSERT INTO stock_movements "
+            "(product_id,movement_type,quantity_milli,quantity_before_milli,quantity_after_milli) "
+            "VALUES (?, 'RECEIVE', 1000, 0, 1000)",
+            [(3,), (4,)],
+        )
+        before_products = connection.execute(
+            "SELECT id,sku,name,unit,cost_price_cents,selling_price_cents "
+            "FROM products ORDER BY id"
+        ).fetchall()
+        before_balances = connection.execute(
+            "SELECT product_id,quantity_on_hand_milli FROM inventory_balances ORDER BY product_id"
+        ).fetchall()
+        before_movements = connection.execute(
+            "SELECT id,product_id,movement_type,quantity_milli,quantity_before_milli,"
+            "quantity_after_milli,reason,reference FROM stock_movements ORDER BY id"
+        ).fetchall()
+
+    _run_alembic(database, "upgrade", "0007_product_unit_immutability")
+
+    with sqlite3.connect(database) as connection:
+        assert connection.execute(
+            "SELECT id,sku,name,unit,cost_price_cents,selling_price_cents "
+            "FROM products ORDER BY id"
+        ).fetchall() == before_products
+        assert connection.execute(
+            "SELECT product_id,quantity_on_hand_milli FROM inventory_balances ORDER BY product_id"
+        ).fetchall() == before_balances
+        assert connection.execute(
+            "SELECT id,product_id,movement_type,quantity_milli,quantity_before_milli,"
+            "quantity_after_milli,reason,reference FROM stock_movements ORDER BY id"
+        ).fetchall() == before_movements
+        trigger = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?",
+            ("trg_products_unit_immutable_after_inventory_history",),
+        ).fetchone()
+        assert trigger is not None
+
+        connection.execute("UPDATE products SET unit='each' WHERE id=1")
+        with pytest.raises(
+            sqlite3.IntegrityError,
+            match="product unit immutable after inventory history",
+        ):
+            connection.execute("UPDATE products SET unit='each' WHERE id=2")
+        with pytest.raises(
+            sqlite3.IntegrityError,
+            match="product unit immutable after inventory history",
+        ):
+            connection.execute("UPDATE products SET unit='each' WHERE id=3")
+        with pytest.raises(
+            sqlite3.IntegrityError,
+            match="product unit immutable after inventory history",
+        ):
+            connection.execute("UPDATE products SET unit='each' WHERE id=4")
+
+        connection.execute("UPDATE products SET unit='kg' WHERE id=2")
+        connection.execute("UPDATE products SET name='Renamed product' WHERE id=2")
+        assert connection.execute(
+            "SELECT unit,name FROM products WHERE id=2"
+        ).fetchone() == ("kg", "Renamed product")
 
 
 def test_auth_foundation_migration_creates_constrained_user_and_session_tables(tmp_path):
@@ -143,7 +223,7 @@ def test_auth_foundation_migration_creates_constrained_user_and_session_tables(t
         assert "ix_auth_sessions_user_revoked" in indexes
         assert "ix_auth_sessions_expires_at" in indexes
         assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == (
-            "0005_staff_lifecycle",
+            "0008_inventory_movement_actor_required",
         )
 
 
@@ -162,7 +242,7 @@ def test_staff_lifecycle_migration_defaults_existing_accounts_and_refuses_downgr
             "('staff@example.com','$argon2id$placeholder','staff')"
         )
 
-    command.upgrade(_alembic_config(database), "head")
+    command.upgrade(_alembic_config(database), "0005_staff_lifecycle")
     with sqlite3.connect(database) as connection:
         assert connection.execute(
             "SELECT email,must_change_password FROM users ORDER BY id"
@@ -226,15 +306,184 @@ def test_single_owner_migration_enforces_partial_unique_index_and_refuses_downgr
         ).fetchone() == (2,)
 
 
-def test_auth_migration_chain_refuses_destructive_downgrade(tmp_path):
+def test_current_migration_head_refuses_downgrade(tmp_path):
     from alembic import command
 
     database = tmp_path / "auth-no-downgrade.db"
     assert_isolated(database)
     upgrade_database_safely(database, confirm_upgrade=True)
 
-    with pytest.raises(RuntimeError, match="temporary-password state"):
+    with pytest.raises(RuntimeError, match="required actor attribution"):
         command.downgrade(_alembic_config(database), "0002_scaled_integer_values")
+
+
+def test_actor_attribution_migration_still_refuses_downgrade(tmp_path):
+    from alembic import command
+
+    database = tmp_path / "actor-attribution-no-downgrade.db"
+    assert_isolated(database)
+    _run_alembic(database, "upgrade", "0006_sale_actor_attribution")
+
+    with pytest.raises(RuntimeError, match="sale and ISSUE actor attribution"):
+        command.downgrade(_alembic_config(database), "0005_staff_lifecycle")
+
+
+def test_legacy_sale_item_delete_is_rejected_after_actor_migration(tmp_path):
+    database = tmp_path / "legacy-actor-attribution.db"
+    assert_isolated(database)
+    _run_alembic(database, "upgrade", "0005_staff_lifecycle")
+
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute(
+            "INSERT INTO users (email,password_hash,role) VALUES "
+            "('owner@legacy-test.test','$argon2id$legacy','owner')"
+        )
+        connection.execute(
+            "INSERT INTO products "
+            "(sku,name,unit,cost_price_cents,selling_price_cents,reorder_level,safety_stock,lead_time_days) "
+            "VALUES ('LEGACY-1','Legacy product','unit',100,200,0,0,0)"
+        )
+        connection.execute(
+            "INSERT INTO inventory_balances (product_id,quantity_on_hand_milli) VALUES (1,1000)"
+        )
+        connection.execute(
+            "INSERT INTO sales (sold_at,reference,total_amount_cents) "
+            "VALUES ('2025-01-02 03:04:05','legacy-sale',200)"
+        )
+        connection.execute(
+            "INSERT INTO stock_movements "
+            "(product_id,movement_type,quantity_milli,quantity_before_milli,quantity_after_milli,reason,reference) "
+            "VALUES (1,'ISSUE',1000,2000,1000,'Sale','legacy-sale')"
+        )
+        connection.execute(
+            "INSERT INTO sale_items "
+            "(sale_id,product_id,stock_movement_id,product_sku,product_name,"
+            "quantity_milli,unit_price_cents,line_total_cents) "
+            "VALUES (1,1,1,'LEGACY-1','Legacy product',1000,200,200)"
+        )
+        connection.commit()
+
+        before = {
+            "sale": connection.execute(
+                "SELECT id,sold_at,reference,total_amount_cents,created_at FROM sales WHERE id=1"
+            ).fetchone(),
+            "movement": connection.execute(
+                "SELECT id,product_id,movement_type,quantity_milli,quantity_before_milli,"
+                "quantity_after_milli,reason,reference,created_at FROM stock_movements WHERE id=1"
+            ).fetchone(),
+            "item": connection.execute(
+                "SELECT id,sale_id,product_id,stock_movement_id,product_sku,product_name,"
+                "quantity_milli,unit_price_cents,line_total_cents FROM sale_items WHERE id=1"
+            ).fetchone(),
+            "balance": connection.execute(
+                "SELECT product_id,quantity_on_hand_milli FROM inventory_balances WHERE product_id=1"
+            ).fetchone(),
+        }
+
+    _run_alembic(database, "upgrade", "head")
+
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("PRAGMA foreign_keys=ON")
+        assert connection.execute(
+            "SELECT created_by_user_id FROM sales WHERE id=1"
+        ).fetchone() == (None,)
+        assert connection.execute(
+            "SELECT actor_user_id FROM stock_movements WHERE id=1"
+        ).fetchone() == (None,)
+        actor_trigger = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' "
+            "AND name='trg_stock_movements_require_actor_before_insert'"
+        ).fetchone()
+        assert actor_trigger is not None
+        sales_actor_fk = next(
+            row for row in connection.execute("PRAGMA foreign_key_list('sales')")
+            if row[3] == "created_by_user_id"
+        )
+        movement_actor_fk = next(
+            row for row in connection.execute("PRAGMA foreign_key_list('stock_movements')")
+            if row[3] == "actor_user_id"
+        )
+        assert sales_actor_fk[2] == movement_actor_fk[2] == "users"
+        assert sales_actor_fk[6] == movement_actor_fk[6] == "RESTRICT"
+        assert "ix_sales_created_by_user_id" in {
+            row[1] for row in connection.execute("PRAGMA index_list('sales')")
+        }
+        assert "ix_stock_movements_actor_user_id" in {
+            row[1] for row in connection.execute("PRAGMA index_list('stock_movements')")
+        }
+        with pytest.raises(sqlite3.IntegrityError, match="sale actor is immutable"):
+            connection.execute(
+                "UPDATE sales SET created_by_user_id=1 WHERE id=1"
+            )
+        connection.rollback()
+        with pytest.raises(sqlite3.IntegrityError, match="movement actor is immutable"):
+            connection.execute(
+                "UPDATE stock_movements SET actor_user_id=1 WHERE id=1"
+            )
+        connection.rollback()
+        after = {
+            "sale": connection.execute(
+                "SELECT id,sold_at,reference,total_amount_cents,created_at FROM sales WHERE id=1"
+            ).fetchone(),
+            "movement": connection.execute(
+                "SELECT id,product_id,movement_type,quantity_milli,quantity_before_milli,"
+                "quantity_after_milli,reason,reference,created_at FROM stock_movements WHERE id=1"
+            ).fetchone(),
+            "item": connection.execute(
+                "SELECT id,sale_id,product_id,stock_movement_id,product_sku,product_name,"
+                "quantity_milli,unit_price_cents,line_total_cents FROM sale_items WHERE id=1"
+            ).fetchone(),
+            "balance": connection.execute(
+                "SELECT product_id,quantity_on_hand_milli FROM inventory_balances WHERE product_id=1"
+            ).fetchone(),
+        }
+        assert after == before
+
+        with pytest.raises(sqlite3.IntegrityError, match="sale item associations are immutable"):
+            connection.execute("DELETE FROM sale_items WHERE id=1")
+        connection.rollback()
+
+        assert connection.execute("SELECT count(*) FROM sale_items WHERE id=1").fetchone() == (1,)
+        assert connection.execute("SELECT count(*) FROM sales WHERE id=1").fetchone() == (1,)
+        assert connection.execute("SELECT count(*) FROM stock_movements WHERE id=1").fetchone() == (1,)
+        assert connection.execute(
+            "SELECT stock_movement_id FROM sale_items WHERE id=1"
+        ).fetchone() == (1,)
+
+        with pytest.raises(sqlite3.IntegrityError, match="new sales require created_by_user_id"):
+            connection.execute(
+                "INSERT INTO sales (sold_at,reference,total_amount_cents) "
+                "VALUES ('2026-01-01 00:00:00','missing-actor',0)"
+            )
+        connection.rollback()
+        connection.execute(
+            "INSERT INTO sales (created_by_user_id,sold_at,reference,total_amount_cents) "
+            "VALUES (1,'2026-01-01 00:00:00','attributed-sale',0)"
+        )
+        assert connection.execute(
+            "SELECT created_by_user_id FROM sales WHERE reference='attributed-sale'"
+        ).fetchone() == (1,)
+
+        with pytest.raises(
+            sqlite3.IntegrityError,
+            match="stock movement actor required",
+        ):
+            connection.execute(
+                "INSERT INTO stock_movements "
+                "(product_id,movement_type,quantity_milli,quantity_before_milli,"
+                "quantity_after_milli) VALUES (1,'RECEIVE',500,1000,1500)"
+            )
+        connection.rollback()
+        connection.execute(
+            "INSERT INTO stock_movements "
+            "(actor_user_id,product_id,movement_type,quantity_milli,"
+            "quantity_before_milli,quantity_after_milli) "
+            "VALUES (1,1,'RECEIVE',500,1000,1500)"
+        )
+        assert connection.execute(
+            "SELECT actor_user_id,quantity_milli FROM stock_movements WHERE id=2"
+        ).fetchone() == (1, 500)
 
 
 def test_migrated_sale_item_check_matches_model_and_enforces_half_up(tmp_path):
@@ -263,6 +512,13 @@ def test_migrated_sale_item_check_matches_model_and_enforces_half_up(tmp_path):
 
         factory = sessionmaker(bind=engine)
         with factory() as session:
+            owner = User(
+                email="owner@migration-test.test",
+                password_hash="$argon2id$test",
+                role="owner",
+            )
+            session.add(owner)
+            session.flush()
             product = Product(
                 sku="ROUND-HALF-UP",
                 name="Rounding test",
@@ -273,11 +529,16 @@ def test_migrated_sale_item_check_matches_model_and_enforces_half_up(tmp_path):
                 safety_stock=0,
                 lead_time_days=0,
             )
-            sale = Sale(sold_at=datetime(2026, 1, 1), total_amount=Decimal("1.01"))
+            sale = Sale(
+                created_by_user_id=owner.id,
+                sold_at=datetime(2026, 1, 1),
+                total_amount=Decimal("1.01"),
+            )
             session.add_all([product, sale])
             session.flush()
             valid_movement = StockMovement(
                 product_id=product.id,
+                actor_user_id=owner.id,
                 movement_type="ISSUE",
                 quantity=Decimal("0.500"),
                 quantity_before=Decimal("1.000"),
@@ -285,6 +546,7 @@ def test_migrated_sale_item_check_matches_model_and_enforces_half_up(tmp_path):
             )
             invalid_movement = StockMovement(
                 product_id=product.id,
+                actor_user_id=owner.id,
                 movement_type="ISSUE",
                 quantity=Decimal("0.500"),
                 quantity_before=Decimal("1.000"),

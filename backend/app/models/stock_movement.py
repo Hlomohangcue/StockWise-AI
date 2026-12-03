@@ -3,12 +3,16 @@
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, String, func
+from sqlalchemy import CheckConstraint, DDL, DateTime, ForeignKey, Index, String, event, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from backend.app.database import Base
 from backend.app.money import MAX_QUANTITY_MILLI
 from backend.app.scaled_types import QuantityMilli
+
+
+STOCK_MOVEMENT_ACTOR_REQUIRED_TRIGGER = "trg_stock_movements_require_actor_before_insert"
+STOCK_MOVEMENT_ACTOR_REQUIRED_ERROR = "stock movement actor required"
 
 
 class StockMovement(Base):
@@ -57,6 +61,15 @@ class StockMovement(Base):
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    actor_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey(
+            "users.id",
+            ondelete="RESTRICT",
+            name="fk_stock_movements_actor_user_id_users",
+        ),
+        nullable=True,
+        index=True,
+    )
     product_id: Mapped[int] = mapped_column(
         ForeignKey("products.id", ondelete="RESTRICT"), nullable=False, index=True
     )
@@ -69,3 +82,30 @@ class StockMovement(Base):
     reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
     reference: Mapped[str | None] = mapped_column(String(200), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, server_default=func.current_timestamp())
+
+
+event.listen(
+    StockMovement.__table__,
+    "after_create",
+    DDL(
+        """CREATE TRIGGER trg_stock_movements_actor_immutable
+        BEFORE UPDATE OF actor_user_id ON stock_movements
+        WHEN NEW.actor_user_id IS NOT OLD.actor_user_id
+        BEGIN
+            SELECT RAISE(ABORT, 'movement actor is immutable');
+        END"""
+    ).execute_if(dialect="sqlite"),
+)
+
+event.listen(
+    StockMovement.__table__,
+    "after_create",
+    DDL(
+        f"""CREATE TRIGGER {STOCK_MOVEMENT_ACTOR_REQUIRED_TRIGGER}
+        BEFORE INSERT ON stock_movements
+        WHEN NEW.actor_user_id IS NULL
+        BEGIN
+            SELECT RAISE(ABORT, '{STOCK_MOVEMENT_ACTOR_REQUIRED_ERROR}');
+        END"""
+    ).execute_if(dialect="sqlite"),
+)

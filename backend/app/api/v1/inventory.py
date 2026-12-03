@@ -14,6 +14,7 @@ from backend.app.schemas.inventory import (
 )
 from backend.app.services.inventory import (
     InsufficientStockError,
+    InventoryActorRequiredError,
     InventoryBusyError,
     InventoryTransactionConflictError,
     ProductNotFoundError,
@@ -57,6 +58,13 @@ def _raise_inventory_conflict() -> None:
     )
 
 
+def _raise_actor_required_conflict() -> None:
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail="Inventory movement actor could not be recorded. Retry the operation.",
+    )
+
+
 @router.post(
     "/receive",
     response_model=InventoryOperationResponse,
@@ -65,7 +73,7 @@ def _raise_inventory_conflict() -> None:
 )
 def receive_inventory(
     data: StockMovementRequest,
-    _principal: AuthenticatedPrincipal = Depends(require_owner_mutation_principal),
+    principal: AuthenticatedPrincipal = Depends(require_owner_mutation_principal),
     session: Session = Depends(get_db),
 ):
     try:
@@ -75,11 +83,16 @@ def receive_inventory(
             quantity=data.quantity,
             reason=data.reason,
             reference=data.reference,
+            actor_user_id=principal.user_id,
         )
     except ProductNotFoundError:
         _raise_not_found()
+    except InventoryActorRequiredError:
+        _raise_actor_required_conflict()
     except (InventoryBusyError, InventoryTransactionConflictError):
         _raise_inventory_conflict()
+    except ValueError as error:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(error)) from error
     return _operation_response(result)
 
 
@@ -91,7 +104,7 @@ def receive_inventory(
 )
 def issue_inventory(
     data: StockMovementRequest,
-    _principal: AuthenticatedPrincipal = Depends(require_owner_mutation_principal),
+    principal: AuthenticatedPrincipal = Depends(require_owner_mutation_principal),
     session: Session = Depends(get_db),
 ):
     try:
@@ -101,13 +114,18 @@ def issue_inventory(
             quantity=data.quantity,
             reason=data.reason,
             reference=data.reference,
+            actor_user_id=principal.user_id,
         )
     except ProductNotFoundError:
         _raise_not_found()
+    except InventoryActorRequiredError:
+        _raise_actor_required_conflict()
     except InsufficientStockError:
         _raise_inventory_conflict()
     except (InventoryBusyError, InventoryTransactionConflictError):
         _raise_inventory_conflict()
+    except ValueError as error:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(error)) from error
     return _operation_response(result)
 
 
@@ -123,7 +141,7 @@ def issue_inventory(
 def adjust_inventory(
     data: StockAdjustmentRequest,
     response: Response,
-    _principal: AuthenticatedPrincipal = Depends(require_owner_mutation_principal),
+    principal: AuthenticatedPrincipal = Depends(require_owner_mutation_principal),
     session: Session = Depends(get_db),
 ):
     try:
@@ -133,11 +151,16 @@ def adjust_inventory(
             target_quantity=data.target_quantity,
             reason=data.reason,
             reference=data.reference,
+            actor_user_id=principal.user_id,
         )
     except ProductNotFoundError:
         _raise_not_found()
+    except InventoryActorRequiredError:
+        _raise_actor_required_conflict()
     except (InventoryBusyError, InventoryTransactionConflictError):
         _raise_inventory_conflict()
+    except ValueError as error:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(error)) from error
     if result.movement is None:
         response.status_code = status.HTTP_200_OK
     return _operation_response(result)

@@ -1,7 +1,7 @@
 """Sales persistence and history queries."""
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from math import ceil
 
@@ -27,6 +27,10 @@ class InactiveProductError(Exception):
     """Raised when a new sale contains a product that is no longer active."""
 
 
+class FutureSaleTimestampError(Exception):
+    """Raised when a sale timestamp exceeds the allowed future tolerance."""
+
+
 @dataclass(frozen=True)
 class SalePage:
     items: list[Sale]
@@ -41,12 +45,18 @@ def _utc_naive(value: datetime) -> datetime:
     return value.astimezone(timezone.utc).replace(tzinfo=None)
 
 
+def _utc_now() -> datetime:
+    """Return the current timezone-aware server time in UTC."""
+    return datetime.now(timezone.utc)
+
+
 def _run_sale_line(
     session: Session,
     *,
     sale_id: int,
     request_line,
     reference: str | None,
+    actor_user_id: int,
 ) -> int:
     # This shared inventory operation updates the balance and inserts an ISSUE
     # movement without committing the sale's outer BEGIN IMMEDIATE transaction.
@@ -56,6 +66,7 @@ def _run_sale_line(
         quantity=request_line.quantity,
         reason="Sale",
         reference=reference,
+        actor_user_id=actor_user_id,
     )
     movement = inventory_result.movement
     assert movement is not None
@@ -77,11 +88,23 @@ def _run_sale_line(
     return cents
 
 
-def record_sale(session: Session, data: SaleCreate) -> Sale:
+def record_sale(session: Session, data: SaleCreate, *, actor_user_id: int) -> Sale:
     """Record a multi-item sale atomically with its inventory issue movements."""
-    sold_at = _utc_naive(data.sold_at) if data.sold_at is not None else datetime.now(timezone.utc).replace(tzinfo=None)
+    if actor_user_id is None:
+        raise ValueError("Sale actor is required.")
 
     def operation() -> int:
+        server_now = _utc_now()
+        if data.sold_at is not None and (
+            data.sold_at.tzinfo is None or data.sold_at.utcoffset() is None
+        ):
+            raise ValueError("Sale timestamps must include a timezone.")
+        submitted_sold_at = data.sold_at or server_now
+        submitted_sold_at_utc = submitted_sold_at.astimezone(timezone.utc)
+        if submitted_sold_at_utc > server_now + timedelta(minutes=5):
+            raise FutureSaleTimestampError
+        sold_at = _utc_naive(submitted_sold_at_utc)
+
         products = [
             session.get(Product, product_id)
             for product_id in dict.fromkeys(item.product_id for item in data.items)
@@ -92,6 +115,7 @@ def record_sale(session: Session, data: SaleCreate) -> Sale:
             raise InactiveProductError
 
         sale = Sale(
+            created_by_user_id=actor_user_id,
             sold_at=sold_at,
             reference=data.reference,
             total_amount=Decimal("0.00"),
@@ -106,6 +130,7 @@ def record_sale(session: Session, data: SaleCreate) -> Sale:
                 sale_id=sale.id,
                 request_line=item,
                 reference=data.reference,
+                actor_user_id=actor_user_id,
             )
             if sale_total_cents > MAX_INT64:
                 raise ValueError("Sale total exceeds the supported 64-bit cent range.")

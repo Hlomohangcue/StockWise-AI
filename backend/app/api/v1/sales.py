@@ -15,6 +15,7 @@ from backend.app.services.inventory import (
     ProductNotFoundError,
 )
 from backend.app.services.sales import (
+    FutureSaleTimestampError,
     InactiveProductError,
     SaleNotFoundError,
     get_sale,
@@ -40,7 +41,12 @@ def create_sale(
     session: Session = Depends(get_db),
 ) -> SaleResponse:
     try:
-        return record_sale(session, data)
+        return record_sale(session, data, actor_user_id=_principal.user_id)
+    except FutureSaleTimestampError:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Sale timestamps cannot be more than five minutes in the future.",
+        ) from None
     except InactiveProductError:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
