@@ -1,5 +1,9 @@
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import hashlib
+import json
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import pytest
 from fastapi.testclient import TestClient
@@ -118,6 +122,15 @@ def login_as(client, email, password):
 
 def post_sale(client, items, *, origin=ORIGIN, **overrides):
     headers = {"Origin": origin} if origin is not None else {}
+    idempotency_key = overrides.pop("idempotency_key", None)
+    if idempotency_key is not False:
+        if idempotency_key is None:
+            payload = {"items": items, **overrides}
+            digest = hashlib.sha256(
+                json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
+            idempotency_key = f"sale-api-{digest[:24]}"
+        headers["Idempotency-Key"] = idempotency_key
     return client.post(
         "/api/v1/sales",
         headers=headers,
@@ -591,3 +604,136 @@ def test_sales_are_append_only_and_openapi_routes_are_registered(sales_context):
     openapi = client.get("/openapi.json").json()
     assert "/api/v1/sales" in openapi["paths"]
     assert "/api/v1/sales/{sale_id}" in openapi["paths"]
+
+
+def test_sale_idempotency_replay_and_payload_conflict(sales_context):
+    client, factory = sales_context
+    product = create_product(client)
+    receive(client, product["id"], "2.000")
+    items = [{"product_id": product["id"], "quantity": "1.000", "unit_price": "2.00"}]
+
+    first = post_sale(client, items, idempotency_key="sale-idempotency-api-key")
+    replay = post_sale(client, items, idempotency_key="sale-idempotency-api-key")
+    conflict = post_sale(
+        client,
+        [{"product_id": product["id"], "quantity": "1.000", "unit_price": "3.00"}],
+        idempotency_key="sale-idempotency-api-key",
+    )
+
+    assert first.status_code == 201
+    assert replay.status_code == 200
+    assert replay.json() == first.json()
+    assert conflict.status_code == 409
+
+    with factory() as session:
+        assert session.scalar(select(func.count()).select_from(Sale)) == 1
+        assert session.scalar(select(func.count()).select_from(SaleItem)) == 1
+        assert session.scalar(
+            select(func.count()).select_from(StockMovement).where(
+                StockMovement.movement_type == "ISSUE"
+            )
+        ) == 1
+        assert session.scalar(
+            select(InventoryBalance.quantity_on_hand).where(
+                InventoryBalance.product_id == product["id"]
+            )
+        ) == Decimal("1.000")
+        sale = session.scalar(select(Sale))
+        assert sale is not None
+        assert sale.idempotency_key == "sale-idempotency-api-key"
+        assert len(sale.idempotency_fingerprint or "") == 64
+
+
+def test_sale_idempotency_key_validation(sales_context):
+    client, _ = sales_context
+    product = create_product(client)
+    receive(client, product["id"], "1.000")
+    items = [{"product_id": product["id"], "quantity": "1.000", "unit_price": "2.00"}]
+
+    assert post_sale(client, items, idempotency_key=False).status_code == 422
+    assert post_sale(client, items, idempotency_key="").status_code == 422
+    assert post_sale(client, items, idempotency_key="too-short").status_code == 422
+    assert post_sale(client, items, idempotency_key="bad/key".ljust(16, "x")).status_code == 422
+    assert post_sale(client, items, idempotency_key="x" * 129).status_code == 422
+
+
+def test_concurrent_identical_sale_retries_create_one_sale(sales_context):
+    client, factory = sales_context
+    product = create_product(client)
+    receive(client, product["id"], "5.000")
+    items = [{"product_id": product["id"], "quantity": "1.000", "unit_price": "2.00"}]
+    key = "concurrent-identical-sale-key"
+    worker_count = 4
+    barrier = Barrier(worker_count)
+
+    def submit():
+        barrier.wait(timeout=10)
+        return post_sale(client, items, idempotency_key=key).status_code
+
+    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+        statuses = list(executor.map(lambda _: submit(), range(worker_count)))
+
+    assert statuses.count(201) == 1
+    assert statuses.count(200) == worker_count - 1
+
+    with factory() as session:
+        assert session.scalar(select(func.count()).select_from(Sale)) == 1
+        assert session.scalar(select(func.count()).select_from(SaleItem)) == 1
+        assert session.scalar(
+            select(func.count()).select_from(StockMovement).where(
+                StockMovement.movement_type == "ISSUE"
+            )
+        ) == 1
+        assert session.scalar(
+            select(InventoryBalance.quantity_on_hand).where(
+                InventoryBalance.product_id == product["id"]
+            )
+        ) == Decimal("4.000")
+
+
+def test_concurrent_conflicting_sale_payloads_create_one_sale(sales_context):
+    client, factory = sales_context
+    product = create_product(client)
+    receive(client, product["id"], "5.000")
+    key = "concurrent-conflicting-sale-key"
+    worker_count = 4
+    barrier = Barrier(worker_count)
+
+    def submit(quantity):
+        barrier.wait(timeout=10)
+        items = [{"product_id": product["id"], "quantity": quantity, "unit_price": "2.00"}]
+        return post_sale(client, items, idempotency_key=key).status_code
+
+    quantities = ["1.000", "2.000", "3.000", "4.000"]
+    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+        statuses = list(executor.map(submit, quantities))
+
+    assert statuses.count(201) == 1
+    assert statuses.count(409) == worker_count - 1
+
+    with factory() as session:
+        sale = session.scalar(select(Sale))
+        movement = session.scalar(
+            select(StockMovement).where(StockMovement.movement_type == "ISSUE")
+        )
+        balance = session.scalar(
+            select(InventoryBalance.quantity_on_hand).where(
+                InventoryBalance.product_id == product["id"]
+            )
+        )
+        assert sale is not None
+        assert movement is not None
+        assert session.scalar(select(func.count()).select_from(Sale)) == 1
+        assert session.scalar(select(func.count()).select_from(SaleItem)) == 1
+        assert session.scalar(
+            select(func.count()).select_from(StockMovement).where(
+                StockMovement.movement_type == "ISSUE"
+            )
+        ) == 1
+        assert balance == Decimal("5.000") - movement.quantity
+        assert movement.quantity in (
+            Decimal("1.000"),
+            Decimal("2.000"),
+            Decimal("3.000"),
+            Decimal("4.000"),
+        )

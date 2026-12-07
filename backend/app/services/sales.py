@@ -1,5 +1,8 @@
 """Sales persistence and history queries."""
 
+import hashlib
+import json
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -9,7 +12,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
 from backend.app.models import Product, Sale, SaleItem
-from backend.app.money import MAX_INT64, decimal_from_cents, line_total_cents
+from backend.app.money import MAX_INT64, decimal_from_cents, line_total_cents, price_cents, quantity_milli
 from backend.app.schemas.sales import SaleCreate
 from backend.app.services.inventory import (
     InventoryOperation,
@@ -31,11 +34,28 @@ class FutureSaleTimestampError(Exception):
     """Raised when a sale timestamp exceeds the allowed future tolerance."""
 
 
+class InvalidIdempotencyKeyError(ValueError):
+    """Raised when an Idempotency-Key header is missing or malformed."""
+
+
+class IdempotencyPayloadConflictError(Exception):
+    """Raised when an existing key is reused with a different canonical payload."""
+
+
+IDEMPOTENCY_KEY_PATTERN = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
+
+
 @dataclass(frozen=True)
 class SalePage:
     items: list[Sale]
     total: int
     total_pages: int
+
+
+@dataclass(frozen=True)
+class SaleCreationResult:
+    sale: Sale
+    replayed: bool
 
 
 def _utc_naive(value: datetime) -> datetime:
@@ -48,6 +68,54 @@ def _utc_naive(value: datetime) -> datetime:
 def _utc_now() -> datetime:
     """Return the current timezone-aware server time in UTC."""
     return datetime.now(timezone.utc)
+
+
+def validate_idempotency_key(value: str | None) -> str:
+    if not isinstance(value, str) or not IDEMPOTENCY_KEY_PATTERN.fullmatch(value):
+        raise InvalidIdempotencyKeyError(
+            "Idempotency-Key must contain 16 to 128 ASCII letters, digits, underscores, or hyphen characters."
+        )
+    return value
+
+
+def canonical_sale_fingerprint(data: SaleCreate) -> str:
+    """Hash the normalized business fields of a sale request."""
+    sold_at = None
+    if data.sold_at is not None:
+        sold_at = (
+            data.sold_at.astimezone(timezone.utc)
+            .isoformat(timespec="microseconds")
+            .replace("+00:00", "Z")
+        )
+
+    items = sorted(
+        (
+            item.product_id,
+            quantity_milli(item.quantity),
+            price_cents(item.unit_price),
+        )
+        for item in data.items
+    )
+    canonical = {
+        "reference": data.reference,
+        "sold_at": sold_at,
+        "items": [
+            {
+                "product_id": product_id,
+                "quantity_milli": quantity,
+                "unit_price_cents": unit_price,
+            }
+            for product_id, quantity, unit_price in items
+        ],
+        "version": 1,
+    }
+    serialized = json.dumps(
+        canonical,
+        ensure_ascii=True,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    return hashlib.sha256(serialized.encode("ascii")).hexdigest()
 
 
 def _run_sale_line(
@@ -88,22 +156,41 @@ def _run_sale_line(
     return cents
 
 
-def record_sale(session: Session, data: SaleCreate, *, actor_user_id: int) -> Sale:
-    """Record a multi-item sale atomically with its inventory issue movements."""
+def record_sale(
+    session: Session,
+    data: SaleCreate,
+    *,
+    actor_user_id: int,
+    idempotency_key: str | None,
+) -> SaleCreationResult:
+    """Record or replay a multi-item sale atomically with inventory movements."""
     if actor_user_id is None:
         raise ValueError("Sale actor is required.")
+    idempotency_key = validate_idempotency_key(idempotency_key)
+    fingerprint = canonical_sale_fingerprint(data)
 
-    def operation() -> int:
+    def operation() -> tuple[int, bool]:
+        existing = session.scalar(
+            select(Sale).where(
+                Sale.created_by_user_id == actor_user_id,
+                Sale.idempotency_key == idempotency_key,
+            )
+        )
+        if existing is not None:
+            if existing.idempotency_fingerprint != fingerprint:
+                raise IdempotencyPayloadConflictError
+            return existing.id, True
+
         server_now = _utc_now()
-        if data.sold_at is not None and (
-            data.sold_at.tzinfo is None or data.sold_at.utcoffset() is None
-        ):
-            raise ValueError("Sale timestamps must include a timezone.")
-        submitted_sold_at = data.sold_at or server_now
-        submitted_sold_at_utc = submitted_sold_at.astimezone(timezone.utc)
-        if submitted_sold_at_utc > server_now + timedelta(minutes=5):
-            raise FutureSaleTimestampError
-        sold_at = _utc_naive(submitted_sold_at_utc)
+        if data.sold_at is not None:
+            if data.sold_at.tzinfo is None or data.sold_at.utcoffset() is None:
+                raise ValueError("Sale timestamps must include a timezone.")
+            submitted_sold_at_utc = data.sold_at.astimezone(timezone.utc)
+            if submitted_sold_at_utc > server_now + timedelta(minutes=5):
+                raise FutureSaleTimestampError
+            sold_at = _utc_naive(submitted_sold_at_utc)
+        else:
+            sold_at = _utc_naive(server_now)
 
         products = [
             session.get(Product, product_id)
@@ -119,6 +206,8 @@ def record_sale(session: Session, data: SaleCreate, *, actor_user_id: int) -> Sa
             sold_at=sold_at,
             reference=data.reference,
             total_amount=Decimal("0.00"),
+            idempotency_key=idempotency_key,
+            idempotency_fingerprint=fingerprint,
         )
         session.add(sale)
         session.flush()
@@ -136,10 +225,11 @@ def record_sale(session: Session, data: SaleCreate, *, actor_user_id: int) -> Sa
                 raise ValueError("Sale total exceeds the supported 64-bit cent range.")
         sale.total_amount = decimal_from_cents(sale_total_cents)
         session.flush()
-        return sale.id
+        return sale.id, False
 
-    sale_id = run_inventory_write_transaction(session, operation)
-    return get_sale(session, sale_id)
+    sale_id, replayed = run_inventory_write_transaction(session, operation)
+    sale = get_sale(session, sale_id)
+    return SaleCreationResult(sale, replayed)
 
 
 def get_sale(session: Session, sale_id: int) -> Sale:

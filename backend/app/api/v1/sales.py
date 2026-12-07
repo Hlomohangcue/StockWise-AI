@@ -1,6 +1,6 @@
 """Version 1 sales recording and history endpoints."""
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
 from pydantic import AwareDatetime
 from sqlalchemy.orm import Session
 
@@ -10,6 +10,7 @@ from backend.app.schemas.sales import SaleCreate, SaleListResponse, SaleResponse
 from backend.app.services.authentication import AuthenticatedPrincipal
 from backend.app.services.inventory import (
     InsufficientStockError,
+    InventoryActorRequiredError,
     InventoryBusyError,
     InventoryTransactionConflictError,
     ProductNotFoundError,
@@ -17,6 +18,8 @@ from backend.app.services.inventory import (
 from backend.app.services.sales import (
     FutureSaleTimestampError,
     InactiveProductError,
+    IdempotencyPayloadConflictError,
+    InvalidIdempotencyKeyError,
     SaleNotFoundError,
     get_sale,
     list_sales,
@@ -37,11 +40,27 @@ def _raise_sale_conflict() -> None:
 @router.post("", response_model=SaleResponse, status_code=status.HTTP_201_CREATED)
 def create_sale(
     data: SaleCreate,
+    response: Response,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     _principal: AuthenticatedPrincipal = Depends(require_owner_mutation_principal),
     session: Session = Depends(get_db),
 ) -> SaleResponse:
     try:
-        return record_sale(session, data, actor_user_id=_principal.user_id)
+        result = record_sale(
+            session,
+            data,
+            actor_user_id=_principal.user_id,
+            idempotency_key=idempotency_key,
+        )
+        response.status_code = status.HTTP_200_OK if result.replayed else status.HTTP_201_CREATED
+        return result.sale
+    except InvalidIdempotencyKeyError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from None
+    except IdempotencyPayloadConflictError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="The Idempotency-Key was already used with a different sale payload.",
+        ) from None
     except FutureSaleTimestampError:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -54,7 +73,12 @@ def create_sale(
         ) from None
     except ProductNotFoundError:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found.")
-    except (InsufficientStockError, InventoryBusyError, InventoryTransactionConflictError):
+    except (
+        InsufficientStockError,
+        InventoryActorRequiredError,
+        InventoryBusyError,
+        InventoryTransactionConflictError,
+    ):
         _raise_sale_conflict()
 
 

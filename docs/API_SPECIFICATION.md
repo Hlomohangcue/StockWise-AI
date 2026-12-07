@@ -29,7 +29,7 @@
 | `GET /api/v1/inventory/{product_id}/balance` | Read balance | Authenticated owner and staff |
 | `GET /api/v1/inventory/movements` | List/filter movements | Authenticated owner and staff |
 | `GET /api/v1/inventory/{product_id}/movements` | Product movement history | Authenticated owner and staff |
-| `POST /api/v1/sales` | Record multi-line sale; inactive products return 409; timestamps more than five minutes ahead return 422 | Authenticated owner only; idempotency is outstanding |
+| `POST /api/v1/sales` | Record multi-line sale; inactive products return 409; timestamps more than five minutes ahead return 422 | Authenticated owner only; requires `Idempotency-Key` |
 | `GET /api/v1/sales` | Filter/page sales history | Authenticated owner and staff (line-level) |
 | `GET /api/v1/sales/{sale_id}` | Sale detail and lines | Authenticated owner and staff |
 | `GET /health` | Health response | Public |
@@ -44,7 +44,7 @@ Existing product, inventory, and sale response contracts should be preserved whe
 
 - Product create/update: current product fields; `safety_stock` and `lead_time_days` may be null to represent missing configuration, while zero remains valid. Responses preserve null.
 - Physical count: `product_id`, `counted_quantity`, `reason_code`, optional `note`; response includes prior quantity, counted quantity, signed difference, resulting balance, movement ID, authenticated actor, and UTC timestamp.
-- Sale create: `items[]` containing `product_id`, `quantity`, and actual `unit_price`; optional timezone-aware `sold_at` and reference. The approved contract requires an `Idempotency-Key` header, but idempotency is not implemented. Response includes sale ID/time, integer-cent-backed totals serialized as decimal values, product snapshots, item/movement IDs, and the authenticated owner actor. The corresponding ISSUE movement records the same actor. Legacy actors remain NULL and are not inferred.
+- Sale create: `items[]` containing `product_id`, `quantity`, and actual `unit_price`; optional timezone-aware `sold_at` and reference. The `Idempotency-Key` header is required for every new sale request. Keys contain 16–128 ASCII letters, digits, underscores, or hyphens. Keys are unique within the authenticated actor scope. Matching replay returns HTTP 200 and the original sale response without inventory or movement changes; a matching key with a different canonical payload returns HTTP 409. Missing or malformed keys return HTTP 422. The canonical fingerprint includes normalized UTC `sold_at` when supplied, `reference`, and sorted item tuples of product ID, integer thousandths, and integer cents. Omitted `sold_at` is canonicalized as null; duplicate item lines remain a multiset. Response includes sale ID/time, integer-cent-backed totals serialized as decimal values, product snapshots, item/movement IDs, and the authenticated owner actor. Legacy actors and idempotency fields remain NULL and are not inferred.
 - Return: original sale item IDs and returned quantities, reason, and optional reference. Response includes linked return record and stock-in movement(s).
 - Completed cancellation: reason and optional note; response links the original sale and compensating movement(s).
 - Correction: original sale, reason, and replacement sale lines; response links original, reversal, replacement, and all movements. Exact line selection/quantity form must match the approved compensation schema.
@@ -68,6 +68,7 @@ These are proposed contracts, not implemented schemas. Use LSL currency decimal 
 | `POST /api/v1/users` | Create staff with initial/temporary credential | Implemented; owner principal and trusted Origin; server assigns `staff` role |
 | `GET /api/v1/users/{user_id}` | Staff account details | Implemented; owner principal; owner records excluded |
 | `PATCH /api/v1/users/{user_id}/status` | Deactivate/reactivate existing staff; no role assignment | Implemented; owner principal and trusted Origin; deactivation revokes sessions |
+| `POST /api/v1/users/transfer-ownership` | Transfer installation ownership to eligible staff | Implemented; current owner, trusted Origin, and current-password reauthentication; demotes former owner, revokes both accounts' sessions, and records the transfer |
 
 Owner bootstrap and recovery are controlled operator procedures, not public endpoints. Exact paths are proposed.
 
@@ -77,6 +78,7 @@ Owner bootstrap and recovery are controlled operator procedures, not public endp
 - Current-user response: `user_id`, `email`, and `role`; no token or hash is returned.
 - Staff create request: `email`, `initial_password`, and optional `must_change_password` (defaults true); response contains safe account fields and timestamps only. The owner role cannot be selected by the client. Deactivate/reactivate changes `is_active`; deactivation revokes active sessions, while reactivation does not restore them.
 - Staff password change request: `current_password`, `new_password`, and `confirmation`; no user ID or role fields are accepted. Success clears `must_change_password`, revokes every account session including the current one, clears its cookie, and requires login again.
+- Ownership transfer request: `target_user_id` and the current owner's `current_password`; extra fields are rejected. The target must be an active staff account with `must_change_password=false`. Success atomically demotes the current owner to staff, promotes the target, revokes sessions for both accounts, stores an immutable audit record, and clears the current cookie. Attempts are limited to five per owner and thirty per peer in a rolling 15-minute window using the shared SQLite database; excess attempts return 429 with `Retry-After`.
 - A `must_change_password` principal is rejected by the normal authentication dependency until changing the password. Implemented product, inventory, and sales routes use that dependency or its owner-mutation counterpart, so temporary-password accounts cannot access them.
 
 ## Proposed tracking and sales compensation routes

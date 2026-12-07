@@ -1,7 +1,9 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import json
 from threading import Event, local
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import event, func, select
@@ -16,7 +18,14 @@ from backend.app.services.inventory import (
     issue_stock as _issue_stock,
     receive_stock as _receive_stock,
 )
-from backend.app.services.sales import FutureSaleTimestampError, InactiveProductError, record_sale
+from backend.app.services.sales import (
+    FutureSaleTimestampError,
+    InactiveProductError,
+    IdempotencyPayloadConflictError,
+    InvalidIdempotencyKeyError,
+    canonical_sale_fingerprint,
+    record_sale,
+)
 
 
 TEST_ACTOR_ID = 1
@@ -79,12 +88,18 @@ def make_product(session, sku="SALES-001", *, active=True):
     return product_id
 
 
-def record_as_owner(session, data):
+def record_as_owner(session, data, *, idempotency_key=None):
     actor_user_id = session.scalar(
         select(User.id).where(User.email == "owner@sales-service.test")
     )
     session.rollback()
-    return record_sale(session, data, actor_user_id=actor_user_id)
+    result = record_sale(
+        session,
+        data,
+        actor_user_id=actor_user_id,
+        idempotency_key=idempotency_key or f"sale-test-{uuid4().hex}",
+    )
+    return result.sale
 
 
 def test_record_multiline_sale_calculates_decimal_totals_and_utc_time(database):
@@ -421,6 +436,7 @@ def test_record_sale_rejects_missing_actor_before_any_writes(database):
                 session,
                 SaleCreate(items=[{"product_id": product_id, "quantity": "1.000", "unit_price": "2.00"}]),
                 actor_user_id=None,
+                idempotency_key="sale-missing-actor-key",
             )
 
     with factory() as session:
@@ -442,6 +458,7 @@ def test_invalid_actor_foreign_key_rolls_back_sale_and_inventory(database):
                 session,
                 SaleCreate(items=[{"product_id": product_id, "quantity": "1.000", "unit_price": "2.00"}]),
                 actor_user_id=999999,
+                idempotency_key="sale-invalid-actor-key",
             )
 
     with factory() as session:
@@ -502,3 +519,136 @@ def test_manual_issue_records_actor_attribution(database):
         movement = session.get(StockMovement, result.movement.id)
         assert movement is not None
         assert movement.actor_user_id == TEST_ACTOR_ID
+
+
+def test_idempotent_replay_conflict_and_actor_scope(database):
+    _, factory = database
+    with factory() as session:
+        product_id = make_product(session)
+        receive_stock(session, product_id=product_id, quantity=Decimal("3.000"))
+        session.rollback()
+        owner_id = session.scalar(
+            select(User.id).where(User.email == "owner@sales-service.test")
+        )
+        staff_id = session.scalar(
+            select(User.id).where(User.email == "staff@sales-service.test")
+        )
+        data = SaleCreate(
+            reference="idempotent",
+            items=[{"product_id": product_id, "quantity": "1.000", "unit_price": "2.00"}],
+        )
+        session.rollback()
+
+        first = record_sale(
+            session,
+            data,
+            actor_user_id=owner_id,
+            idempotency_key="sale-idempotency-service-key",
+        )
+        session.rollback()
+        replay = record_sale(
+            session,
+            data,
+            actor_user_id=owner_id,
+            idempotency_key="sale-idempotency-service-key",
+        )
+        assert first.replayed is False
+        assert replay.replayed is True
+        assert replay.sale.id == first.sale.id
+
+        session.rollback()
+        with pytest.raises(IdempotencyPayloadConflictError):
+            record_sale(
+                session,
+                SaleCreate(
+                    reference="idempotent",
+                    items=[{"product_id": product_id, "quantity": "2.000", "unit_price": "2.00"}],
+                ),
+                actor_user_id=owner_id,
+                idempotency_key="sale-idempotency-service-key",
+            )
+
+        other_actor = record_sale(
+            session,
+            data,
+            actor_user_id=staff_id,
+            idempotency_key="sale-idempotency-service-key",
+        )
+        assert other_actor.replayed is False
+        assert other_actor.sale.created_by_user_id == staff_id
+
+    with factory() as session:
+        assert session.scalar(select(func.count()).select_from(Sale)) == 2
+        assert session.scalar(select(func.count()).select_from(SaleItem)) == 2
+        assert session.scalar(
+            select(InventoryBalance.quantity_on_hand).where(
+                InventoryBalance.product_id == product_id
+            )
+        ) == Decimal("1.000")
+
+
+def test_canonical_sale_fingerprint_normalizes_fields(database):
+    first = SaleCreate.model_validate({
+        "items": [
+            {"unit_price": "1.10", "quantity": "1.000", "product_id": 2},
+            {"quantity": "0.001", "product_id": 1, "unit_price": "0.50"},
+            {"product_id": 2, "quantity": "1.000", "unit_price": "1.1"},
+        ],
+        "sold_at": "2026-12-01T12:00:00+02:00",
+        "reference": " normalized ",
+    })
+    second = SaleCreate.model_validate({
+        "reference": "normalized",
+        "sold_at": "2026-12-01T10:00:00Z",
+        "items": [
+            {"product_id": 2, "quantity": "1", "unit_price": "1.10"},
+            {"product_id": 1, "unit_price": "0.5", "quantity": "0.001"},
+            {"unit_price": "1.1", "product_id": 2, "quantity": "1.000"},
+        ],
+    })
+
+    assert canonical_sale_fingerprint(first) == canonical_sale_fingerprint(second)
+    assert len(canonical_sale_fingerprint(first)) == 64
+
+    duplicate_lines = SaleCreate.model_validate({
+        "items": [
+            {"product_id": 1, "quantity": "1.000", "unit_price": "2.00"},
+            {"product_id": 1, "quantity": "1.000", "unit_price": "2.00"},
+        ],
+    })
+    reversed_duplicate_lines = SaleCreate.model_validate({
+        "items": [
+            {"unit_price": "2.0", "product_id": 1, "quantity": "1"},
+            {"quantity": "1.000", "unit_price": "2.00", "product_id": 1},
+        ],
+    })
+    assert canonical_sale_fingerprint(duplicate_lines) == canonical_sale_fingerprint(
+        reversed_duplicate_lines
+    )
+
+    property_order_a = SaleCreate.model_validate(json.loads(
+        '{"items":[{"product_id":1,"quantity":"1.000","unit_price":"2.00"}],'
+        '"reference":"json","sold_at":"2026-12-01T10:00:00Z"}'
+    ))
+    property_order_b = SaleCreate.model_validate(json.loads(
+        '{"sold_at":"2026-12-01T12:00:00+02:00","reference":"json",'
+        '"items":[{"unit_price":"2.0","quantity":"1","product_id":1}]}'
+    ))
+    assert canonical_sale_fingerprint(property_order_a) == canonical_sale_fingerprint(
+        property_order_b
+    )
+
+
+def test_idempotency_key_validation(database):
+    _, factory = database
+    with factory() as session:
+        product_id = make_product(session)
+        data = SaleCreate(items=[{"product_id": product_id, "quantity": "1.000", "unit_price": "2.00"}])
+        for key in (None, "", "too-short", "bad/key-xxxxxxxx", "x" * 129):
+            with pytest.raises(InvalidIdempotencyKeyError):
+                record_sale(
+                    session,
+                    data,
+                    actor_user_id=TEST_ACTOR_ID,
+                    idempotency_key=key,
+                )

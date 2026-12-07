@@ -99,8 +99,173 @@ def test_fresh_database_is_created_by_alembic_baseline(tmp_path):
             "alembic_version",
         }
         assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == (
-            "0008_inventory_movement_actor_required",
+            "0012_sale_idempotency_validation",
         )
+    verify_database_integrity(database)
+
+
+def test_migration_0012_preserves_legacy_sales_items_actors_and_foreign_keys(tmp_path):
+    database = tmp_path / "migration-0012-preservation.db"
+    assert_isolated(database)
+    _run_alembic(database, "upgrade", "0005_staff_lifecycle")
+
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute(
+            "INSERT INTO users (email,password_hash,role,is_active,must_change_password) "
+            "VALUES ('legacy-owner@0012.test','$argon2id$legacy','owner',1,0)"
+        )
+        connection.execute(
+            "INSERT INTO products "
+            "(sku,name,unit,cost_price_cents,selling_price_cents,reorder_level,safety_stock,lead_time_days) "
+            "VALUES ('LEGACY-0012','Legacy 0012','item',100,250,0,0,0)"
+        )
+        connection.execute(
+            "INSERT INTO inventory_balances (product_id,quantity_on_hand_milli) "
+            "VALUES (1,1000)"
+        )
+        connection.execute(
+            "INSERT INTO sales (sold_at,reference,total_amount_cents) "
+            "VALUES ('2025-02-01 10:00:00','legacy-0012',250)"
+        )
+        connection.execute(
+            "INSERT INTO stock_movements "
+            "(product_id,movement_type,quantity_milli,quantity_before_milli,"
+            "quantity_after_milli,reason,reference) "
+            "VALUES (1,'ISSUE',1000,2000,1000,'Sale','legacy-0012')"
+        )
+        connection.execute(
+            "INSERT INTO sale_items "
+            "(sale_id,product_id,stock_movement_id,product_sku,product_name,"
+            "quantity_milli,unit_price_cents,line_total_cents) "
+            "VALUES (1,1,1,'LEGACY-0012','Legacy 0012',1000,250,250)"
+        )
+        connection.commit()
+
+    _run_alembic(database, "upgrade", "0012_sale_idempotency_validation")
+
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("PRAGMA foreign_keys=ON")
+        assert connection.execute(
+            "SELECT created_by_user_id,idempotency_key,idempotency_fingerprint "
+            "FROM sales WHERE id=1"
+        ).fetchone() == (None, None, None)
+        assert connection.execute(
+            "SELECT actor_user_id FROM stock_movements WHERE id=1"
+        ).fetchone() == (None,)
+        assert connection.execute(
+            "SELECT sale_id,product_id,stock_movement_id,product_sku,product_name,"
+            "quantity_milli,unit_price_cents,line_total_cents FROM sale_items WHERE id=1"
+        ).fetchone() == (1, 1, 1, "LEGACY-0012", "Legacy 0012", 1000, 250, 250)
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+
+        sale_items_fks = {
+            (row[2], row[3], row[4], row[6])
+            for row in connection.execute("PRAGMA foreign_key_list('sale_items')")
+        }
+        assert ("sales", "sale_id", "id", "RESTRICT") in sale_items_fks
+        assert ("products", "product_id", "id", "RESTRICT") in sale_items_fks
+        assert ("stock_movements", "stock_movement_id", "id", "RESTRICT") in sale_items_fks
+
+    verify_database_integrity(database)
+
+
+def test_sale_idempotency_migration_preserves_history_and_enforces_unique_keys(tmp_path):
+    database = tmp_path / "sale-idempotency.db"
+    assert_isolated(database)
+    _run_alembic(database, "upgrade", "0010_shared_owner_transfer_rate_limit")
+
+    with sqlite3.connect(database) as connection:
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute(
+            "INSERT INTO users (email,password_hash,role,is_active,must_change_password) "
+            "VALUES ('owner@idempotency.test','$argon2id$legacy','owner',1,0)"
+        )
+        owner_id = connection.execute(
+            "SELECT id FROM users WHERE email='owner@idempotency.test'"
+        ).fetchone()[0]
+        connection.execute(
+            "INSERT INTO sales "
+            "(created_by_user_id,sold_at,reference,total_amount_cents) "
+            "VALUES (?, '2025-01-01 10:00:00', 'legacy', 250)",
+            (owner_id,),
+        )
+        connection.execute(
+            "INSERT INTO sales "
+            "(created_by_user_id,sold_at,reference,total_amount_cents) "
+            "VALUES (?, '2025-01-02 10:00:00', 'legacy-two', 500)",
+            (owner_id,),
+        )
+        connection.commit()
+
+    _run_alembic(database, "upgrade", "0011_sale_idempotency")
+    _run_alembic(database, "upgrade", "0012_sale_idempotency_validation")
+
+    with sqlite3.connect(database) as connection:
+        connection.execute("PRAGMA foreign_keys=ON")
+        columns = {
+            row[1]: row
+            for row in connection.execute("PRAGMA table_info(sales)").fetchall()
+        }
+        assert "idempotency_key" in columns
+        assert "idempotency_fingerprint" in columns
+        assert connection.execute(
+            "SELECT count(*) FROM sales "
+            "WHERE idempotency_key IS NULL AND idempotency_fingerprint IS NULL"
+        ).fetchone() == (2,)
+
+        fingerprint = "a" * 64
+        connection.execute(
+            "INSERT INTO sales "
+            "(created_by_user_id,sold_at,reference,total_amount_cents,"
+            "idempotency_key,idempotency_fingerprint) "
+            "VALUES (?, '2025-01-03 10:00:00', 'new', 100, ?, ?)",
+            (owner_id, "sale-idempotency-001", fingerprint),
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(
+                "INSERT INTO sales "
+                "(created_by_user_id,sold_at,reference,total_amount_cents,"
+                "idempotency_key,idempotency_fingerprint) "
+                "VALUES (?, '2025-01-04 10:00:00', 'duplicate', 200, ?, ?)",
+                (owner_id, "sale-idempotency-001", "b" * 64),
+            )
+        connection.rollback()
+
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(
+                "INSERT INTO sales "
+                "(created_by_user_id,sold_at,reference,total_amount_cents,"
+                "idempotency_key,idempotency_fingerprint) "
+                "VALUES (?, '2025-01-05 10:00:00', 'partial', 100, ?, NULL)",
+                (owner_id, "sale-idempotency-002"),
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(
+                "INSERT INTO sales "
+                "(created_by_user_id,sold_at,reference,total_amount_cents,"
+                "idempotency_key,idempotency_fingerprint) "
+                "VALUES (?, '2025-01-06 10:00:00', 'bad-key', 100, ?, ?)",
+                (owner_id, "bad/key-xxxxxxx", "a" * 64),
+            )
+        for key in ("short", "x" * 129):
+            with pytest.raises(sqlite3.IntegrityError):
+                connection.execute(
+                    "INSERT INTO sales "
+                    "(created_by_user_id,sold_at,reference,total_amount_cents,"
+                    "idempotency_key,idempotency_fingerprint) "
+                    "VALUES (?, '2025-01-06 10:00:00', 'bad-key-length', 100, ?, ?)",
+                    (owner_id, key, "b" * 64),
+                )
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(
+                "INSERT INTO sales "
+                "(created_by_user_id,sold_at,reference,total_amount_cents,"
+                "idempotency_key,idempotency_fingerprint) "
+                "VALUES (?, '2025-01-07 10:00:00', 'bad-fingerprint', 100, ?, ?)",
+                (owner_id, "sale-idempotency-003", "A" * 64),
+            )
+
     verify_database_integrity(database)
 
 
@@ -225,7 +390,7 @@ def test_auth_foundation_migration_creates_constrained_user_and_session_tables(t
         assert "ix_auth_sessions_user_revoked" in indexes
         assert "ix_auth_sessions_expires_at" in indexes
         assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == (
-            "0008_inventory_movement_actor_required",
+            "0012_sale_idempotency_validation",
         )
 
 
@@ -482,7 +647,7 @@ def test_current_migration_head_refuses_downgrade(tmp_path):
     assert_isolated(database)
     upgrade_database_safely(database, confirm_upgrade=True)
 
-    with pytest.raises(RuntimeError, match="required actor attribution"):
+    with pytest.raises(RuntimeError, match="0012"):
         command.downgrade(_alembic_config(database), "0002_scaled_integer_values")
 
 

@@ -28,7 +28,32 @@ class Sale(Base):
             f"typeof(total_amount_cents) = 'integer' AND total_amount_cents BETWEEN 0 AND {MAX_INT64}",
             name="ck_sales_total_amount_cents_range",
         ),
+        CheckConstraint(
+            "(idempotency_key IS NULL AND idempotency_fingerprint IS NULL) "
+            "OR (idempotency_key IS NOT NULL AND idempotency_fingerprint IS NOT NULL)",
+            name="ck_sales_idempotency_pair",
+        ),
+        CheckConstraint(
+            "idempotency_key IS NULL OR "
+            "(typeof(idempotency_key) = 'text' AND length(idempotency_key) BETWEEN 16 AND 128 "
+            "AND idempotency_key NOT GLOB "
+            "'*[^0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-]*')",
+            name="ck_sales_idempotency_key_format",
+        ),
+        CheckConstraint(
+            "idempotency_fingerprint IS NULL OR "
+            "(typeof(idempotency_fingerprint) = 'text' "
+            "AND length(idempotency_fingerprint) = 64 "
+            "AND idempotency_fingerprint NOT GLOB '*[^0123456789abcdef]*')",
+            name="ck_sales_idempotency_fingerprint_format",
+        ),
         Index("ix_sales_sold_at_id", "sold_at", "id"),
+        Index(
+            "uq_sales_actor_idempotency_key",
+            "created_by_user_id",
+            "idempotency_key",
+            unique=True,
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -46,6 +71,8 @@ class Sale(Base):
     sold_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     reference: Mapped[str | None] = mapped_column(String(200), nullable=True)
     total_amount: Mapped[Decimal] = mapped_column("total_amount_cents", MoneyCents(), nullable=False)
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    idempotency_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, server_default=func.current_timestamp()
     )
@@ -125,6 +152,19 @@ event.listen(
         WHEN NEW.created_by_user_id IS NOT OLD.created_by_user_id
         BEGIN
             SELECT RAISE(ABORT, 'sale actor is immutable');
+        END"""
+    ).execute_if(dialect="sqlite"),
+)
+event.listen(
+    Sale.__table__,
+    "after_create",
+    DDL(
+        """CREATE TRIGGER trg_sales_idempotency_immutable
+        BEFORE UPDATE OF idempotency_key, idempotency_fingerprint ON sales
+        WHEN NEW.idempotency_key IS NOT OLD.idempotency_key
+          OR NEW.idempotency_fingerprint IS NOT OLD.idempotency_fingerprint
+        BEGIN
+            SELECT RAISE(ABORT, 'sale idempotency fields are immutable');
         END"""
     ).execute_if(dialect="sqlite"),
 )

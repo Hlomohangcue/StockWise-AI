@@ -6,6 +6,8 @@
 
 Only `owner` and `staff` roles exist. Owner administers one business installation. All changes to products, inventory, sales, tracking, staff, and purchasing decisions are owner-only. Staff can read products, balances, movement history, line-level sales history, dashboard, reorder results, AI explanations, and permitted reports. Backend authorization is mandatory.
 
+Only the current owner may transfer installation ownership, and only to an active staff account that has completed any required temporary-password change. The owner must reauthenticate with their current password. In one transaction, the former owner becomes staff, the target becomes the sole owner, all sessions for both accounts are revoked, and an immutable transfer record is written. The current session cookie is cleared after success. No public owner recovery or self-service reset flow is provided.
+
 ## Products
 
 SKU is unique within this single-business database. Category remains optional free text. Product creation does not activate tracking. Missing lead time or safety stock differs from zero: explicit zero is valid; missing configuration makes a reorder result non-actionable. Lead time is an integer number of calendar days, including weekends and holidays.
@@ -35,6 +37,7 @@ The initial currency is the Lesotho loti (LSL).
 - Supplied sale timestamps must be timezone-aware and are stored in UTC. Timestamps exactly five minutes ahead of server time are accepted; reject timestamps further ahead.
 - Sales are not scheduled for future execution. An accepted timestamp does not defer the transaction: StockWise does not queue sales, run scheduled sales in the background, or make automatic future inventory deductions.
 - Each sale request has a unique idempotency key. Same key and same canonical payload returns the original sale; same key with a different payload is a conflict; a genuinely new sale requires a new key.
+- Idempotency keys are ASCII strings of 16–128 letters, digits, underscores, or hyphens. The key is scoped to the authenticated owner actor. A replay returns HTTP 200 and does not create movements or change inventory; a payload conflict returns HTTP 409.
 - Use Python `Decimal` for monetary calculations; do not use binary floating-point money calculations. Persist monetary values as integer minor units and expose currency amounts as decimal values with two decimal places at API boundaries. Use `ROUND_HALF_UP` where rounding is required.
 - Proposed implementation rule pending confirmation: round each sale line total to two decimal places using `ROUND_HALF_UP`, then sum the rounded lines. This rounding order is not an approved business decision.
 - Apply the same money policy to sales and compensating transactions.
