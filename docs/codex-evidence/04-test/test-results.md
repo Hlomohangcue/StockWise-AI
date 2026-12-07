@@ -75,5 +75,21 @@ The execution date for this result was not recorded. This focused test is separa
 
 - Preserve full raw logs or a CI artifact for T-003 runs if stronger archival evidence is required.
 - Include failing results and subsequent reruns, not only the final green run.
-- Recover raw logs for T-002 reported runs if available. Tests remain outstanding for idempotent replay/conflict/concurrency and complete physical-count/reason-code semantics. Manual inventory movement actor attribution is covered by T-006a and T-006b; their raw logs were not archived. Product-unit immutability tests were executed in T-005; their raw logs were not archived.
+- Recover raw logs for T-002 reported runs if available. At the 2026-12-03 record point, tests remained outstanding for idempotent replay/conflict/concurrency and complete physical-count/reason-code semantics. Sale idempotency was implemented later, but its backend test outcomes are not added to this record here. Manual inventory movement actor attribution is covered by T-006a and T-006b; their raw logs were not archived. Product-unit immutability tests were executed in T-005; their raw logs were not archived.
 - Run migration tests only on isolated disposable databases; never use a developer database as a test fixture.
+
+## 2026-12-07 Frontend MVP Milestone 1 verification
+
+The frontend authentication tests use Vitest with jsdom and mocked API responses; they do not start the backend or access an application database. The login, session restore, logout, owner/staff navigation, protected routes, 401/403/network handling, temporary-password flow, and browser-storage non-persistence assertions are recorded in the source test files.
+
+| Run ID | Date | Command/environment | Result | Captured log/source | Status |
+|---|---|---|---|---|---|
+| T-008 | 2026-12-07 | `frontend` working directory: `npm test` | Exit 0; 20 passed across 2 test files; 0 failed/skipped | Vitest output observed during implementation; standalone result at `frontend/.tsupgrader/runtime-validation/standalone-result.json` | VERIFIED |
+| T-009a | 2026-12-07 | `frontend` working directory: `npm run lint` | Exit 0; no lint diagnostics | Command output observed during implementation; also passed in standalone validation | VERIFIED |
+| T-009b | 2026-12-07 | `frontend` working directory: `npm run build` | Exit 0; Vite production build completed | Command output observed during implementation; also passed in standalone validation | VERIFIED |
+| T-009c | 2026-12-07 | Standalone runtime plan `frontend/.tsupgrader/runtime-validation/eval-plan.json` | Setup `npm ci` succeeded; 4/4 assertions passed: tests (20/20), lint, production build, and HTTP probe of Vite `/` returned 200 | `frontend/.tsupgrader/runtime-validation/standalone-result.json` | VERIFIED |
+| T-010 | 2026-12-07 | Standalone runtime plan replay after owner temporary-password correction | Setup `npm ci` succeeded; 4/4 assertions passed. Vitest: 21 passed across 2 files; lint and production build passed; Vite `/` HTTP probe returned 200 | Updated `frontend/.tsupgrader/runtime-validation/standalone-result.json` | VERIFIED |
+
+No browser-recorded E2E flow was run; the selected runtime check was the HTTP probe, while behavior is exercised by isolated jsdom tests. After the owner-state correction, `git diff --check -- frontend docs/codex-evidence` passed. Repository-wide `git diff --check` exited 2 on pre-existing trailing whitespace in modified `CLAUDE.md` line 50; that unrelated content was not changed by this milestone. No backend tests, migrations, or application databases were accessed for the frontend work.
+
+The T-010 regression tests verify that an owner login with `must_change_password=true` receives no password form and makes no staff password-change request; a staff temporary-password login still reaches the form; and a role-less `/auth/me` temporary-password 403 requires reauthentication before the role-specific flow is shown.

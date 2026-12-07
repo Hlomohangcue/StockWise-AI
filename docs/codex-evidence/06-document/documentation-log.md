@@ -40,3 +40,13 @@ Project documentation exists in both Git history and the working tree. Commit 2,
 ## Subsequent evidence status (2026-12-03)
 
 The exact Commit 2 scope above is verified from Git history. `docs/PRD.md` remains outside it; its current working-tree changes are uncommitted. The Codex evidence files in this directory are staged but not yet a committed evidence milestone. No claim is made here that all documentation or other working-tree changes were committed.
+
+## 2026-12-07 follow-up: Frontend MVP Milestone 1 evidence
+
+This update adds the frontend authentication/access-control implementation record, verified password-change contract, and observed frontend test/lint/build results to the existing Build, Test, Document, Ship, and register records. It preserves the November 30 and December 3 entries as dated historical snapshots. The implementation and this evidence update remain uncommitted and unstaged; no commit or push was made for Milestone 1. The pre-existing `CLAUDE.md`, `docs/MVP_IMPLEMENTATION_PLAN.md`, and `.claude/` changes were preserved.
+
+The evidence includes `frontend/.tsupgrader/runtime-validation/standalone-result.json`. The runtime plan used an HTTP probe rather than browser recording; the result verifies Vite serves its root route, not a live authenticated backend session. No application database was accessed.
+
+### Owner temporary-password correction (2026-12-07)
+
+Follow-up review found no backend/database invariant preventing an owner row from carrying `must_change_password=true`, although the existing password-change endpoint is staff-only. The frontend now requires role confirmation before showing the staff form, blocks an owner in that state without calling the endpoint, and requires reauthentication when `/auth/me` returns the role-less temporary-password 403. The updated test/build/lint/runtime results are recorded as T-010; no backend or database files changed.

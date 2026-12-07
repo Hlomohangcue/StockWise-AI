@@ -1,121 +1,97 @@
-import { useState } from 'react'
-import heroImg from './assets/hero.png'
-import reactLogo from './assets/react.svg'
-import viteLogo from './assets/vite.svg'
+import { Navigate, Route, Routes, useLocation, Outlet } from 'react-router-dom'
 import './App.css'
+import AppShell from './components/AppShell.jsx'
+import { AuthErrorState, LoadingState } from './components/ProtectedRoute.jsx'
+import { useAuth } from './auth/useAuth.js'
+import LoginPage from './pages/LoginPage.jsx'
+import PasswordChangePage from './pages/PasswordChangePage.jsx'
+
+function ProtectedRoute() {
+  const auth = useAuth()
+  const location = useLocation()
+
+  if (auth.status === 'loading') {
+    return <LoadingState message="Restoring your session..." />
+  }
+  if (auth.status === 'error') {
+    return <AuthErrorState error={auth.error} onRetry={auth.restoreSession} />
+  }
+  if (auth.status === 'unauthenticated') {
+    return <Navigate to="/login" state={{ from: location }} replace />
+  }
+  if (
+    auth.status === 'password-change-required' ||
+    auth.status === 'password-change-unavailable' ||
+    auth.status === 'password-change-role-unverified'
+  ) {
+    return <Navigate to="/password-change" replace />
+  }
+
+  return <Outlet />
+}
+
+function RequireRole({ role, children }) {
+  const { user } = useAuth()
+  if (user?.role !== role) {
+    return <Navigate to="/app" replace />
+  }
+  return children
+}
+
+function WorkspacePage({ role }) {
+  return (
+    <section className="workspace-card">
+      <p className="eyebrow">{role} workspace</p>
+      <h2>{role === 'owner' ? 'Owner workspace' : 'Staff workspace'}</h2>
+      <p>StockWise business screens will be added in later milestones.</p>
+    </section>
+  )
+}
+
+function HomePage() {
+  const { user } = useAuth()
+  return (
+    <section className="workspace-card">
+      <p className="eyebrow">Signed in as {user.role}</p>
+      <h2>Welcome to StockWise</h2>
+      <p>Your account is ready. Inventory and sales tools are not part of this milestone.</p>
+    </section>
+  )
+}
+
+function NotFound() {
+  return <Navigate to="/" replace />
+}
 
 function App() {
-  const [count, setCount] = useState(0)
-
   return (
-    <>
-      <section id="center">
-        <div className="hero">
-          <img src={heroImg} className="base" width="170" height="179" alt="" />
-          <img src={reactLogo} className="framework" alt="React logo" />
-          <img src={viteLogo} className="vite" alt="Vite logo" />
-        </div>
-        <div>
-          <h1>Get started</h1>
-          <p>
-            Edit <code>src/App.jsx</code> and save to test <code>HMR</code>
-          </p>
-        </div>
-        <button
-          type="button"
-          className="counter"
-          onClick={() => setCount((count) => count + 1)}
-        >
-          Count is {count}
-        </button>
-      </section>
-
-      <div className="ticks"></div>
-
-      <section id="next-steps">
-        <div id="docs">
-          <svg className="icon" role="presentation" aria-hidden="true">
-            <use href="/icons.svg#documentation-icon"></use>
-          </svg>
-          <h2>Documentation</h2>
-          <p>Your questions, answered</p>
-          <ul>
-            <li>
-              <a href="https://vite.dev/" target="_blank">
-                <img className="logo" src={viteLogo} alt="" />
-                Explore Vite
-              </a>
-            </li>
-            <li>
-              <a href="https://react.dev/" target="_blank">
-                <img className="button-icon" src={reactLogo} alt="" />
-                Learn more
-              </a>
-            </li>
-          </ul>
-        </div>
-        <div id="social">
-          <svg className="icon" role="presentation" aria-hidden="true">
-            <use href="/icons.svg#social-icon"></use>
-          </svg>
-          <h2>Connect with us</h2>
-          <p>Join the Vite community</p>
-          <ul>
-            <li>
-              <a href="https://github.com/vitejs/vite" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#github-icon"></use>
-                </svg>
-                GitHub
-              </a>
-            </li>
-            <li>
-              <a href="https://chat.vite.dev/" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#discord-icon"></use>
-                </svg>
-                Discord
-              </a>
-            </li>
-            <li>
-              <a href="https://x.com/vite_js" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#x-icon"></use>
-                </svg>
-                X.com
-              </a>
-            </li>
-            <li>
-              <a href="https://bsky.app/profile/vite.dev" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#bluesky-icon"></use>
-                </svg>
-                Bluesky
-              </a>
-            </li>
-          </ul>
-        </div>
-      </section>
-
-      <div className="ticks"></div>
-      <section id="spacer"></section>
-    </>
+    <Routes>
+      <Route path="/" element={<Navigate to="/app" replace />} />
+      <Route path="/login" element={<LoginPage />} />
+      <Route path="/password-change" element={<PasswordChangePage />} />
+      <Route element={<ProtectedRoute />}>
+        <Route path="/app" element={<AppShell />}>
+          <Route index element={<HomePage />} />
+          <Route
+            path="owner"
+            element={
+              <RequireRole role="owner">
+                <WorkspacePage role="owner" />
+              </RequireRole>
+            }
+          />
+          <Route
+            path="staff"
+            element={
+              <RequireRole role="staff">
+                <WorkspacePage role="staff" />
+              </RequireRole>
+            }
+          />
+        </Route>
+      </Route>
+      <Route path="*" element={<NotFound />} />
+    </Routes>
   )
 }
 

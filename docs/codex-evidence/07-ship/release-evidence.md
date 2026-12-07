@@ -20,7 +20,13 @@ Commits 1 and 2 exist locally on `main`:
 - `b623c6c0847479d487443ab47eeab101bd1027ed` — `feat: enforce product and movement attribution invariants`
 - `864fc264432a6993d76c19d0e6c5a046244c31e2` — `docs: clarify StockWise product and operational rules`
 
-The November 30 `origin/main` observation refers to the older `1dafd2c` revision and does not establish whether either later commit was pushed. No push of Commit 1 or Commit 2 has been verified. No CI workflow or CI run evidence was found. The recorded T-005/T-006a/T-006b checks are local test results, not CI results. Committed migration files do not establish that a migration was executed: no production migration, deployment, production release, or application database operation has been performed or reported in this workflow.
+At this 2026-12-03 capture, push status for Commit 1 and Commit 2 had not been verified. No CI workflow or CI run evidence was found. The recorded T-005/T-006a/T-006b checks are local test results, not CI results. Committed migration files do not establish that a migration was executed: no production migration, deployment, production release, or application database operation had been performed or reported in that workflow.
+
+## 2026-12-07 Git push and frontend milestone status
+
+A read-only verification after pushing confirmed local `main`, `origin/main`, and remote `refs/heads/main` at `4eee6327a5d0b83565ac1e67bbc3a60b8b3e8aca`; the six commits then ahead of the previously observed `origin/main` were pushed. This confirms branch synchronization, not a product release or deployment. No CI run, release tag, hosted demo, or production deployment is evidenced.
+
+Frontend MVP Milestone 1 implementation and evidence were added to the worktree on 2026-12-07 after that push. They remain uncommitted; they are not included in `4eee632`. Frontend tests used mocked API responses, and the HTTP probe checked only the local Vite root route. No application database was accessed.
 
 ## Verification status
 
