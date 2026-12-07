@@ -1,12 +1,13 @@
 # Deployment and Operations
 
-**Status:** Operational guidance for the current SQLite migration foundation and intended deployment. The current working-tree migration chain includes `0008_inventory_movement_actor_required` after `0007_product_unit_immutability`, which follows `0006_sale_actor_attribution`; deploy all three in sequence. No Docker/Compose configuration currently exists in the repository.
+**Status:** Operational guidance for the current SQLite migration foundation and intended deployment. The configured linear migration chain currently ends at `0012_sale_idempotency_validation`, after `0011_sale_idempotency` and `0010_shared_owner_transfer_rate_limit`. No Docker/Compose configuration currently exists in the repository.
 
 ## Target topology
 
 - React/Vite frontend built and served behind an HTTPS endpoint.
 - FastAPI backend serving API routes.
 - One backend writer using one persistent SQLite database volume.
+- Ownership-transfer rate limits are stored in that database and shared by worker processes using the same file. Separate database files do not share counters.
 - Prefer same-origin routing for frontend/API. If origins differ, use explicit CORS allowlist and matching credential, CSRF, and Origin controls; never wildcard credentialed CORS.
 - `/health` remains a non-sensitive health endpoint.
 
@@ -20,7 +21,7 @@ No backend start command is documented in the existing README and no Docker file
 
 ## Phase 1 database operations
 
-The application does not create or migrate tables at startup. Alembic's configured working-tree migration chain is linear and currently ends at `0008_inventory_movement_actor_required`:
+The application does not create or migrate tables at startup. Alembic's configured migration chain is linear and currently ends at `0012_sale_idempotency_validation`:
 
 1. `0001_initial`
 2. `0002_scaled_integer_values`
@@ -30,10 +31,14 @@ The application does not create or migrate tables at startup. Alembic's configur
 6. `0006_sale_actor_attribution`
 7. `0007_product_unit_immutability`
 8. `0008_inventory_movement_actor_required`
+9. `0009_controlled_owner_transfer`
+10. `0010_shared_owner_transfer_rate_limit`
+11. `0011_sale_idempotency`
+12. `0012_sale_idempotency_validation`
 
-For a fresh database, the explicit `fresh` command applies the full chain, including `0006_sale_actor_attribution`, its dependent `0007_product_unit_immutability`, and `0008_inventory_movement_actor_required`, to the current Alembic head; do not manually stop after revisions `0001` or `0002`. For an existing database, use only the documented validation/adoption or backed-up upgrade procedure supported for that database's exact baseline. Migration commands and safety rules are documented in [Database and Migration Design](DATABASE.md#implemented-phase-1-migration-operations).
+For a fresh database, the explicit `fresh` command applies the full chain, including `0006_sale_actor_attribution`, its dependent `0007_product_unit_immutability`, `0008_inventory_movement_actor_required`, `0009_controlled_owner_transfer`, `0010_shared_owner_transfer_rate_limit`, `0011_sale_idempotency`, and `0012_sale_idempotency_validation`, to the current Alembic head; do not manually stop after revisions `0001` or `0002`. For an existing database, use only the documented validation/adoption or backed-up upgrade procedure supported for that database's exact baseline. Migration commands and safety rules are documented in [Database and Migration Design](DATABASE.md#implemented-phase-1-migration-operations).
 
-For a fresh installation, choose and record the intended database path, then initialize it explicitly. The command refuses an existing database path and applies the full configured chain through `0008_inventory_movement_actor_required`, after `0007_product_unit_immutability` and `0006_sale_actor_attribution`:
+For a fresh installation, choose and record the intended database path, then initialize it explicitly. The command refuses an existing database path and applies the full configured chain through `0012_sale_idempotency_validation`, after revisions `0006_sale_actor_attribution`, `0007_product_unit_immutability`, `0008_inventory_movement_actor_required`, `0009_controlled_owner_transfer`, `0010_shared_owner_transfer_rate_limit`, and `0011_sale_idempotency`:
 
 ```powershell
 python -m backend.app.db_migrations fresh --database .\backend\data\stockwise.db --confirm-fresh
@@ -43,7 +48,7 @@ Never run the fresh command against an existing file. For an existing database, 
 
 This MVP migration workflow assumes one SQLite writer, a local same-filesystem atomic rename, and an operator-run migration. Adoption retains an exact rollback copy through publication and post-publication verification, restores it on ordinary verification failure, and keeps the verified external backup. Abrupt termination can leave a discoverable rollback copy; filesystem/device failure can prevent automatic recovery. Do not run migration commands concurrently with application writes or from multiple replicas.
 
-Revisions 0006–0008 are forward-only; Alembic downgrade refuses automatic reversal. Apply corrections through a subsequent forward migration. Before deployment, verify an external backup and define recovery: restoring it may discard writes made afterward, so stop writers and assess/reconcile that data before restore. See [Database and Migration Design](DATABASE.md#alembic-and-existing-database-adoption) for the policy.
+Revisions 0006–0012 are forward-only; Alembic downgrade refuses automatic reversal. Apply corrections through a subsequent forward migration. Before deployment, verify an external backup and define recovery: restoring it may discard writes made afterward, so stop writers and assess/reconcile that data before restore. See [Database and Migration Design](DATABASE.md#alembic-and-existing-database-adoption) for the policy.
 
 ## Secrets and security
 
