@@ -164,7 +164,7 @@ def _set_session_cookie(response: Response, settings: AuthSettings, token: str) 
     )
 
 
-def _clear_session_cookie(response: Response, settings: AuthSettings) -> None:
+def clear_session_cookie(response: Response, settings: AuthSettings) -> None:
     response.delete_cookie(
         key=settings.session_cookie_name,
         path="/",
@@ -263,7 +263,7 @@ def change_password_endpoint(
         raise HTTPException(
             status_code=503, detail="Password change is temporarily unavailable."
         ) from None
-    _clear_session_cookie(response, settings)
+    clear_session_cookie(response, settings)
     response.status_code = status.HTTP_204_NO_CONTENT
     return response
 
@@ -282,6 +282,6 @@ def logout_endpoint(
             revoke_session(session, token)
     except SQLAlchemyError:
         raise HTTPException(status_code=503, detail="Logout is temporarily unavailable.") from None
-    _clear_session_cookie(response, settings)
+    clear_session_cookie(response, settings)
     response.status_code = status.HTTP_204_NO_CONTENT
     return response

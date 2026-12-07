@@ -8,7 +8,12 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from backend.app.database import Base, create_database_engine
-from backend.app.models import AuthSession, User
+from backend.app.models import (
+    AuthSession,
+    OwnershipTransfer,
+    OwnershipTransferAttempt,
+    User,
+)
 from backend.app.security.passwords import hash_password, verify_password
 from backend.app.security.tokens import hash_session_token
 from backend.app.services.authentication import (
@@ -201,6 +206,277 @@ def test_owner_cannot_be_targeted_through_staff_status_routes(staff_environment)
         },
     )
     assert password_change.status_code == 403
+
+
+def test_owner_transfer_demotes_old_owner_promotes_staff_and_revokes_both_sessions(
+    staff_environment,
+):
+    client, _engine, factory, _app = staff_environment
+    target_id = add_staff(
+        factory,
+        email="next-owner@example.com",
+        must_change=False,
+    )
+    owner_login(client)
+    owner_token = client.cookies.get("stockwise_session")
+
+    with factory() as session:
+        other_owner_session = create_login_session(
+            session,
+            email="owner@example.com",
+            password=OWNER_PASSWORD,
+        )
+    with factory() as session:
+        target_session = create_login_session(
+            session,
+            email="next-owner@example.com",
+            password=STAFF_PASSWORD,
+        )
+
+    response = client.post(
+        "/api/v1/users/transfer-ownership",
+        headers={"Origin": ORIGIN},
+        json={
+            "target_user_id": target_id,
+            "current_password": OWNER_PASSWORD,
+        },
+    )
+
+    assert response.status_code == 204
+    assert "max-age=0" in response.headers["set-cookie"].lower()
+    with factory() as session:
+        previous_owner = session.get(User, 1)
+        new_owner = session.get(User, target_id)
+        assert previous_owner.role == "staff"
+        assert new_owner.role == "owner"
+        assert session.scalar(
+            select(func.count()).select_from(User).where(User.role == "owner")
+        ) == 1
+
+        audit = session.scalar(select(OwnershipTransfer))
+        assert audit.previous_owner_id == previous_owner.id
+        assert audit.new_owner_id == new_owner.id
+        assert audit.transferred_at is not None
+
+        revoked = session.scalars(
+            select(AuthSession).where(
+                AuthSession.user_id.in_((previous_owner.id, new_owner.id))
+            )
+        ).all()
+        assert len(revoked) == 3
+        assert all(item.revoked_at == audit.transferred_at for item in revoked)
+        revoked_by_id = {item.id: item for item in revoked}
+        assert revoked_by_id[other_owner_session.principal.session_id].revoked_at is not None
+        assert revoked_by_id[target_session.principal.session_id].revoked_at is not None
+        assert any(
+            item.token_hash == hash_session_token(owner_token)
+            for item in revoked
+        )
+
+    assert client.get("/api/v1/auth/me").status_code == 401
+    client.cookies.clear()
+    new_owner_login = api_login(client, "next-owner@example.com", STAFF_PASSWORD)
+    assert new_owner_login.status_code == 200
+    assert new_owner_login.json()["role"] == "owner"
+    assert client.get("/api/v1/users").status_code == 200
+
+
+def test_owner_transfer_rejects_anonymous_staff_and_untrusted_origin(staff_environment):
+    client, _engine, factory, app = staff_environment
+    target_id = add_staff(factory, email="next-owner@example.com", must_change=False)
+    payload = {
+        "target_user_id": target_id,
+        "current_password": OWNER_PASSWORD,
+    }
+
+    assert client.post(
+        "/api/v1/users/transfer-ownership",
+        headers={"Origin": ORIGIN},
+        json=payload,
+    ).status_code == 401
+
+    owner_login(client)
+    assert client.post(
+        "/api/v1/users/transfer-ownership",
+        json=payload,
+    ).status_code == 403
+
+    with TestClient(app, base_url="https://testserver") as staff_client:
+        api_login(staff_client, "next-owner@example.com", STAFF_PASSWORD)
+        denied = staff_client.post(
+            "/api/v1/users/transfer-ownership",
+            headers={"Origin": ORIGIN},
+            json=payload,
+        )
+        assert denied.status_code == 403
+
+    with factory() as session:
+        assert session.scalar(
+            select(func.count()).select_from(User).where(User.role == "owner")
+        ) == 1
+        assert session.scalar(select(OwnershipTransfer)) is None
+
+
+def test_owner_transfer_requires_correct_password_and_eligible_staff_target(
+    staff_environment,
+):
+    client, _engine, factory, _app = staff_environment
+    ready_target_id = add_staff(
+        factory,
+        email="ready@example.com",
+        must_change=False,
+    )
+    inactive_target_id = add_staff(
+        factory,
+        email="inactive@example.com",
+        active=False,
+        must_change=False,
+    )
+    temporary_target_id = add_staff(
+        factory,
+        email="temporary@example.com",
+        must_change=True,
+    )
+    owner_login(client)
+
+    wrong_password = client.post(
+        "/api/v1/users/transfer-ownership",
+        headers={"Origin": ORIGIN},
+        json={
+            "target_user_id": ready_target_id,
+            "current_password": "wrong owner password",
+        },
+    )
+    assert wrong_password.status_code == 401
+
+    for target_id in (1, 999, inactive_target_id, temporary_target_id):
+        response = client.post(
+            "/api/v1/users/transfer-ownership",
+            headers={"Origin": ORIGIN},
+            json={
+                "target_user_id": target_id,
+                "current_password": OWNER_PASSWORD,
+            },
+        )
+        assert response.status_code == 404
+
+    with factory() as session:
+        assert session.scalar(
+            select(func.count()).select_from(User).where(User.role == "owner")
+        ) == 1
+        assert session.scalar(select(OwnershipTransfer)) is None
+        assert session.get(User, ready_target_id).role == "staff"
+
+
+def test_owner_transfer_reauthentication_is_rate_limited(staff_environment):
+    client, _engine, factory, _app = staff_environment
+
+    target_id = add_staff(factory, email="next-owner@example.com", must_change=False)
+    owner_login(client)
+    payload = {
+        "target_user_id": target_id,
+        "current_password": "incorrect owner password",
+    }
+
+    responses = [
+        client.post(
+            "/api/v1/users/transfer-ownership",
+            headers={"Origin": ORIGIN},
+            json=payload,
+        )
+        for _ in range(5)
+    ]
+    blocked = client.post(
+        "/api/v1/users/transfer-ownership",
+        headers={"Origin": ORIGIN},
+        json=payload,
+    )
+
+    assert all(response.status_code == 401 for response in responses)
+    assert blocked.status_code == 429
+    assert blocked.headers["retry-after"] == "900"
+    with factory() as session:
+        assert session.get(User, 1).role == "owner"
+        assert session.get(User, target_id).role == "staff"
+        assert session.scalar(select(OwnershipTransfer)) is None
+        assert session.scalar(
+            select(func.count()).select_from(OwnershipTransferAttempt).where(
+                OwnershipTransferAttempt.owner_user_id == 1
+            )
+        ) == 5
+
+
+def test_owner_transfer_rate_limit_is_shared_across_database_engines(staff_environment):
+    _client, engine, factory, _app = staff_environment
+    from backend.app.services.ownership_rate_limit import (
+        record_ownership_transfer_attempt,
+    )
+
+    second_engine = create_database_engine(str(engine.url))
+    second_factory = sessionmaker(
+        bind=second_engine,
+        autoflush=False,
+        autocommit=False,
+    )
+    try:
+        for attempt in range(5):
+            session_factory = factory if attempt % 2 == 0 else second_factory
+            with session_factory() as session:
+                assert record_ownership_transfer_attempt(
+                    session,
+                    owner_user_id=1,
+                    peer_address="192.0.2." + str(attempt + 1),
+                )
+
+        with second_factory() as session:
+            assert not record_ownership_transfer_attempt(
+                session,
+                owner_user_id=1,
+                peer_address="198.51.100.1",
+            )
+    finally:
+        second_engine.dispose()
+
+
+def test_owner_transfer_audit_failure_rolls_back_roles_and_session_revocations(
+    staff_environment,
+):
+    client, _engine, factory, _app = staff_environment
+    target_id = add_staff(factory, email="next-owner@example.com", must_change=False)
+    owner_login(client)
+    owner_token = client.cookies.get("stockwise_session")
+    with factory() as session:
+        session.execute(
+            text(
+                "CREATE TRIGGER reject_owner_transfer_audit "
+                "BEFORE INSERT ON ownership_transfers "
+                "BEGIN SELECT RAISE(ABORT, 'injected'); END"
+            )
+        )
+        session.commit()
+
+    response = client.post(
+        "/api/v1/users/transfer-ownership",
+        headers={"Origin": ORIGIN},
+        json={
+            "target_user_id": target_id,
+            "current_password": OWNER_PASSWORD,
+        },
+    )
+    assert response.status_code == 503
+
+    with factory() as session:
+        assert session.get(User, 1).role == "owner"
+        assert session.get(User, target_id).role == "staff"
+        assert session.scalar(select(OwnershipTransfer)) is None
+        auth_session = session.scalar(
+            select(AuthSession).where(
+                AuthSession.token_hash == hash_session_token(owner_token)
+            )
+        )
+        assert auth_session.revoked_at is None
+        session.execute(text("DROP TRIGGER reject_owner_transfer_audit"))
+        session.commit()
 
 
 def test_temporary_staff_must_change_password_and_is_gated_by_normal_principal(

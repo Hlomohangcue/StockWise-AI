@@ -19,6 +19,13 @@ class StaffStatusRequest(BaseModel):
     is_active: bool
 
 
+class OwnershipTransferRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target_user_id: int = Field(gt=0)
+    current_password: str = Field(max_length=128)
+
+
 class StaffAccountResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

@@ -6,6 +6,10 @@ from backend.app.models.stock_movement import StockMovement
 from backend.app.models.sale import Sale, SaleItem
 from backend.app.models.user import User, UserRole
 from backend.app.models.auth_session import AuthSession
+from backend.app.models.ownership_transfer import (
+    OwnershipTransfer,
+    OwnershipTransferAttempt,
+)
 
 __all__ = [
     "Product",
@@ -16,4 +20,6 @@ __all__ = [
     "User",
     "UserRole",
     "AuthSession",
+    "OwnershipTransfer",
+    "OwnershipTransferAttempt",
 ]

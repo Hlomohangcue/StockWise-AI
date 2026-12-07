@@ -94,6 +94,8 @@ def test_fresh_database_is_created_by_alembic_baseline(tmp_path):
             "sale_items",
             "users",
             "auth_sessions",
+            "ownership_transfers",
+            "ownership_transfer_attempts",
             "alembic_version",
         }
         assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == (
@@ -225,6 +227,173 @@ def test_auth_foundation_migration_creates_constrained_user_and_session_tables(t
         assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == (
             "0008_inventory_movement_actor_required",
         )
+
+
+def test_owner_transfer_migration_preserves_accounts_and_creates_immutable_audit(tmp_path):
+    database = tmp_path / "owner-transfer-audit.db"
+    assert_isolated(database)
+    _run_alembic(database, "upgrade", "0008_inventory_movement_actor_required")
+
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "INSERT INTO users (email,password_hash,role) VALUES "
+            "('owner@example.com','$argon2id$owner','owner'),"
+            "('staff@example.com','$argon2id$staff','staff')"
+        )
+        connection.execute(
+            "INSERT INTO auth_sessions (user_id,token_hash,expires_at) "
+            "VALUES (1, ?, '2030-01-01 00:00:00')",
+            ("a" * 64,),
+        )
+        users_before = connection.execute(
+            "SELECT id,email,role,is_active,must_change_password FROM users ORDER BY id"
+        ).fetchall()
+        sessions_before = connection.execute(
+            "SELECT id,user_id,token_hash,expires_at,revoked_at FROM auth_sessions"
+        ).fetchall()
+
+    _run_alembic(database, "upgrade", "0009_controlled_owner_transfer")
+
+    with sqlite3.connect(database) as connection:
+        assert connection.execute(
+            "SELECT id,email,role,is_active,must_change_password FROM users ORDER BY id"
+        ).fetchall() == users_before
+        assert connection.execute(
+            "SELECT id,user_id,token_hash,expires_at,revoked_at FROM auth_sessions"
+        ).fetchall() == sessions_before
+        columns = {
+            row[1]
+            for row in connection.execute(
+                "PRAGMA table_info('ownership_transfers')"
+            ).fetchall()
+        }
+        assert columns == {
+            "id",
+            "previous_owner_id",
+            "new_owner_id",
+            "transferred_at",
+        }
+        foreign_keys = connection.execute(
+            "PRAGMA foreign_key_list('ownership_transfers')"
+        ).fetchall()
+        assert len(foreign_keys) == 2
+        indexes = {
+            row[1]
+            for row in connection.execute(
+                "PRAGMA index_list('ownership_transfers')"
+            ).fetchall()
+        }
+        assert indexes == {
+            "ix_ownership_transfers_previous_owner_id",
+            "ix_ownership_transfers_new_owner_id",
+            "ix_ownership_transfers_transferred_at",
+        }
+
+        connection.execute(
+            "INSERT INTO ownership_transfers (previous_owner_id,new_owner_id) "
+            "VALUES (1,2)"
+        )
+        with pytest.raises(
+            sqlite3.IntegrityError,
+            match="ownership transfer records are immutable",
+        ):
+            connection.execute(
+                "UPDATE ownership_transfers SET new_owner_id=1 WHERE id=1"
+            )
+        with pytest.raises(
+            sqlite3.IntegrityError,
+            match="ownership transfer records are immutable",
+        ):
+            connection.execute("DELETE FROM ownership_transfers WHERE id=1")
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(
+                "INSERT INTO ownership_transfers (previous_owner_id,new_owner_id) "
+                "VALUES (1,1)"
+            )
+        assert connection.execute(
+            "SELECT version_num FROM alembic_version"
+        ).fetchone() == ("0009_controlled_owner_transfer",)
+
+    from alembic import command
+
+    from backend.app.migration_safety import _alembic_config
+
+    with pytest.raises(RuntimeError, match="ownership-transfer history"):
+        command.downgrade(
+            _alembic_config(database),
+            "0008_inventory_movement_actor_required",
+        )
+
+
+def test_shared_owner_transfer_rate_limit_migration_preserves_data_and_refuses_downgrade(
+    tmp_path,
+):
+    from alembic import command
+
+    database = tmp_path / "owner-transfer-rate-limit.db"
+    assert_isolated(database)
+    _run_alembic(database, "upgrade", "0009_controlled_owner_transfer")
+
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "INSERT INTO users (email,password_hash,role) VALUES "
+            "('owner@example.com','$argon2id$owner','owner'),"
+            "('staff@example.com','$argon2id$staff','staff')"
+        )
+        connection.execute(
+            "INSERT INTO auth_sessions (user_id,token_hash,expires_at) "
+            "VALUES (1, ?, '2030-01-01 00:00:00')",
+            ("a" * 64,),
+        )
+        users_before = connection.execute(
+            "SELECT id,email,role,is_active,must_change_password FROM users ORDER BY id"
+        ).fetchall()
+        sessions_before = connection.execute(
+            "SELECT id,user_id,token_hash,expires_at,revoked_at FROM auth_sessions"
+        ).fetchall()
+
+    _run_alembic(database, "upgrade", "0010_shared_owner_transfer_rate_limit")
+
+    with sqlite3.connect(database) as connection:
+        assert connection.execute(
+            "SELECT id,email,role,is_active,must_change_password FROM users ORDER BY id"
+        ).fetchall() == users_before
+        assert connection.execute(
+            "SELECT id,user_id,token_hash,expires_at,revoked_at FROM auth_sessions"
+        ).fetchall() == sessions_before
+        assert connection.execute(
+            "SELECT COUNT(*) FROM ownership_transfer_attempts"
+        ).fetchone() == (0,)
+        columns = {
+            row[1]
+            for row in connection.execute(
+                "PRAGMA table_info('ownership_transfer_attempts')"
+            ).fetchall()
+        }
+        assert columns == {"id", "owner_user_id", "peer_hash", "attempted_at"}
+        foreign_keys = connection.execute(
+            "PRAGMA foreign_key_list('ownership_transfer_attempts')"
+        ).fetchall()
+        assert len(foreign_keys) == 1
+        assert foreign_keys[0][6].upper() == "CASCADE"
+        indexes = {
+            row[1]
+            for row in connection.execute(
+                "PRAGMA index_list('ownership_transfer_attempts')"
+            ).fetchall()
+        }
+        assert indexes == {
+            "ix_ownership_transfer_attempts_owner_time",
+            "ix_ownership_transfer_attempts_peer_time",
+        }
+        assert connection.execute(
+            "SELECT version_num FROM alembic_version"
+        ).fetchone() == ("0010_shared_owner_transfer_rate_limit",)
+
+    from backend.app.migration_safety import _alembic_config
+
+    with pytest.raises(RuntimeError, match="0010"):
+        command.downgrade(_alembic_config(database), "0009_controlled_owner_transfer")
 
 
 def test_staff_lifecycle_migration_defaults_existing_accounts_and_refuses_downgrade(tmp_path):

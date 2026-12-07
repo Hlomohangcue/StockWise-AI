@@ -3,22 +3,37 @@
 from collections.abc import Callable
 from math import ceil
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from backend.app.api.v1.auth import (
+    clear_session_cookie,
     require_owner_mutation_principal,
     require_owner_principal,
 )
 from backend.app.schemas.staff import (
+    OwnershipTransferRequest,
     StaffAccountResponse,
     StaffCreateRequest,
     StaffListResponse,
     StaffStatusRequest,
 )
+from backend.app.security.config import get_auth_settings
 from backend.app.security.sessions import utc_now_naive
 from backend.app.services.authentication import AuthenticatedPrincipal
+from backend.app.services.ownership import (
+    InvalidOwnerTransferPasswordError,
+    OwnerNoLongerAvailableError,
+    OwnershipTransferTransactionError,
+    TransferTargetUnavailableError,
+    transfer_ownership,
+)
+from backend.app.services.ownership_rate_limit import (
+    ATTEMPT_WINDOW,
+    OwnershipTransferRateLimitUnavailableError,
+    record_ownership_transfer_attempt,
+)
 from backend.app.services.staff import (
     DuplicateStaffEmailError,
     InvalidStaffEmailError,
@@ -128,3 +143,60 @@ def update_staff_status(
     except StaffLifecycleError:
         raise HTTPException(status_code=409, detail="Staff account status could not be updated.") from None
     return StaffAccountResponse.model_validate(account)
+
+
+@router.post("/transfer-ownership", status_code=status.HTTP_204_NO_CONTENT)
+def transfer_installation_ownership(
+    data: OwnershipTransferRequest,
+    request: Request,
+    response: Response,
+    _owner: AuthenticatedPrincipal = Depends(require_owner_mutation_principal),
+    session_factory: Callable[[], Session] = Depends(get_staff_session_factory),
+) -> Response:
+    peer = request.client.host if request.client else "unknown"
+    try:
+        with session_factory() as session:
+            if not record_ownership_transfer_attempt(
+                session,
+                owner_user_id=_owner.user_id,
+                peer_address=peer,
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Too many authentication attempts. Try again later.",
+                    headers={
+                        "Retry-After": str(int(ATTEMPT_WINDOW.total_seconds()))
+                    },
+                )
+            transfer_ownership(
+                session,
+                current_owner_id=_owner.user_id,
+                target_user_id=data.target_user_id,
+                current_password=data.current_password,
+            )
+    except InvalidOwnerTransferPasswordError:
+        raise HTTPException(
+            status_code=401, detail="Current password is incorrect."
+        ) from None
+    except OwnerNoLongerAvailableError:
+        raise HTTPException(status_code=403, detail="Owner access is required.") from None
+    except TransferTargetUnavailableError:
+        raise HTTPException(
+            status_code=404, detail="Eligible staff account not found."
+        ) from None
+    except OwnershipTransferTransactionError:
+        raise HTTPException(
+            status_code=409, detail="Ownership transfer could not be completed."
+        ) from None
+    except OwnershipTransferRateLimitUnavailableError:
+        raise HTTPException(
+            status_code=503, detail="Ownership transfer is temporarily unavailable."
+        ) from None
+    except SQLAlchemyError:
+        raise HTTPException(
+            status_code=503, detail="Ownership transfer is temporarily unavailable."
+        ) from None
+
+    clear_session_cookie(response, get_auth_settings())
+    response.status_code = status.HTTP_204_NO_CONTENT
+    return response
