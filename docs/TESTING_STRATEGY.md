@@ -4,20 +4,38 @@
 
 ## Existing test coverage
 
-Backend test source currently covers database/Product constraints, product API behavior, inventory models/services/APIs, sales models/services/APIs, authentication, staff lifecycle, migrations (`backend/tests/test_migrations.py`), and health. Sales tests include Decimal half-up rounding, rollback after a later-line failure, inactive-product rejection, and concurrent sale attempts. There is no frontend test setup. This document lists test source; it does not itself establish that any tests were executed.
+Backend test source covers database/product constraints, product API behavior, inventory models/services/APIs, sales models/services/APIs, authentication, staff lifecycle, migrations (`backend/tests/test_migrations.py`), and health. Sales tests include Decimal rounding, rollback, inactive-product rejection, concurrent sale attempts, idempotency key validation, replay/payload conflicts, and concurrent identical/conflicting retries. Sale idempotency is implemented and tested; it does not extend to manual stock-operation POSTs.
 
-Current implementation coverage includes authenticated owner/staff route access, owner-only inventory mutations, Origin/cross-site rejection, rejected-write stock preservation, sale/generated-ISSUE and manual movement actor attribution, deterministic sale timestamp boundaries, and product-unit immutability across zero/nonzero balance rows and movement history. Manual movement tests cover authenticated owner attribution for RECEIVE/ISSUE/ADJUSTMENT, rejection of client-supplied actor IDs, missing-actor service validation, safe translation of the specific trigger failure, and database rollback. Product tests cover same-unit and unrelated updates, atomic rejection, direct SQL trigger behavior, both coordinated SQLite write orderings, and safe busy conflicts. Migration tests verify 0008 installation, 0006 → 0007 → 0008 chain integrity, full-chain metadata parity, historical NULL actor and inventory preservation, valid/NULL direct inserts, and prior 0006/0007 behavior. Outstanding tests include complete physical-count semantics/reason codes and sale idempotency.
+### Frontend automated tests
+
+The frontend uses Vitest with the `jsdom` environment and React Testing Library. API modules are mocked in UI tests; API-client tests mock `fetch`. The main test files are:
+
+- `frontend/src/App.test.jsx`: authentication/session restoration, protected routes, owner/staff access, catalogue pagination/filtering and visible-page balances, product details/history, product administration, stock operations, decimal formatting, validation/accessibility, loading/error/session-expiry states, and Phase 5–10 regressions.
+- `frontend/src/api/client.test.js` and `frontend/src/api/inventory.test.js`: credentialed request behavior, exact inventory paths/query parameters, response/error parsing, Decimal string preservation, and uncertain stock-operation response classification.
+- `frontend/src/components/stockOperationCoordination.test.js`: Phase 10 coordination using Web Locks and browser-storage test doubles. It exercises simultaneous same-product exclusion, independent products, marker persistence, reconciliation, stale attempts, and fail-closed errors. App tests simulate `storage` events. These tests do not open real browser tabs or verify browser Web Locks interoperability.
+
+The `frontend/package.json` scripts are `npm test` (`vitest run`), `npm run lint` (Oxlint), and `npm run build` (Vite production build). In the restricted environment, recorded frontend verification used ` .\node_modules\.bin\vitest.cmd run --configLoader runner` and ` .\node_modules\.bin\vite.cmd build --configLoader runner`, with `npm.cmd run lint`. The latest reported Milestone 2 verification is T-021 (2026-12-10): 75 focused reconciliation tests and 167 tests across four frontend test files; lint, an isolated production build (60 modules), and relevant diff checks were also reported as passed. Exact recorded outcomes are in [Codex evidence test results](codex-evidence/04-test/test-results.md). These are prior reported results, not checks rerun for this remediation, and do not establish that the current staged snapshot passed.
+
+Current implementation coverage includes authenticated owner/staff route access, owner-only inventory mutations, Origin/cross-site rejection, rejected-write stock preservation, sale/generated-ISSUE and manual movement actor attribution, deterministic sale timestamp boundaries, and product-unit immutability across zero/nonzero balance rows and movement history. Manual movement tests cover authenticated owner attribution for RECEIVE/ISSUE/ADJUSTMENT, rejection of client-supplied actor IDs, missing-actor service validation, safe translation of the specific trigger failure, and database rollback. Product tests cover same-unit and unrelated updates, atomic rejection, direct SQL trigger behavior, both coordinated SQLite write orderings, and safe busy conflicts. Migration tests verify 0008 installation, the 0006 → 0007 → 0008 dependency segment, full-chain metadata parity through `0012_sale_idempotency_validation`, historical NULL actor and inventory preservation, valid/NULL direct inserts, and prior 0006/0007 behavior. Complete physical-count semantics and reason codes remain outstanding.
 
 ## Required future coverage
 
-### Unit and service tests
+The current product and inventory endpoints and the Milestone 2 frontend workflows already have tests, as summarized under Existing test coverage and recorded in the Codex test results. Backend API tests use isolated test database fixtures; frontend component/API tests use mocked responses. These are regression requirements to retain as the implementation evolves, not missing future test work:
+
+- Both roles can read products, balances, movement history, and sales; staff are denied owner-only product changes, inventory mutations, and sale creation. Frontend route/control tests complement, but do not replace, backend authorization tests.
+- Product pagination, activity filtering, product details, balance responses, movement fields/order/pagination, and product validation/conflict behavior are covered by backend tests; catalogue, details, and history behavior is covered by mocked frontend tests.
+- Receive, issue, and target-balance adjustment validation and results, including insufficient stock, zero target/no-change adjustment, actor attribution, and stock preservation on rejected requests are covered by backend tests. Mocked frontend tests cover owner-only controls, review/confirmation, decimal-string display, errors, refresh, and uncertain-operation guards.
+- Sales and inventory transaction, actor-attribution, the tested migration chain through 0008, the 0002 scaled-money conversion/line-total checks, and actor-scoped sale-idempotency coverage described above remain regression coverage. Manual stock-operation POSTs do not have backend idempotency keys.
+
+The remaining cases below are for planned capabilities, expanded future migrations, or real-browser verification. Add access/validation/conflict tests when new endpoints are implemented, and retain the current regression coverage above rather than treating it as an unimplemented gap.
+
+### Planned-capability unit and service tests
 
 - Dashboard classification: on-hand zero is out of stock; positive on-hand below the effective reorder point is low stock; positive on-hand exactly equal to the effective reorder point is low stock; on-hand above it is healthy. Exercise valid effective reorder points at each boundary and verify classifications are mutually exclusive.
 - Missing lead time and missing safety stock each remain distinct from zero and do not silently produce an effective reorder point. Insufficient tracking history does not produce a fabricated actionable threshold. Zero on-hand remains out of stock when reorder calculation is unavailable; a positive balance with unavailable calculation is non-actionable and receives no unapproved stock status.
-- Negative on-hand is rejected by the relevant integrity constraint or reported as a data-integrity failure; it is never assigned a normal dashboard classification.
 - Dashboard quantity totals group products by unit of measure; quantities in different units are never added together; product counts remain distinct from quantity totals.
 
-Dashboard and tracking test cases explicitly cover:
+Once dashboard and tracking capabilities are implemented, test cases should cover:
 
 1. An inactive product with zero stock is excluded from actionable out-of-stock counts.
 2. An inactive product with positive stock below its configured reorder level is excluded from actionable low-stock counts.
@@ -33,51 +51,49 @@ Dashboard and tracking test cases explicitly cover:
 12. For active tracked products, zero on-hand is out of stock; positive on-hand below or exactly equal to effective reorder point is low stock; on-hand above it is healthy.
 13. Grouped stock quantity totals never combine different units, and product counts remain separate from quantity totals.
 14. Missing lead time or safety stock is not treated as zero; insufficient tracking history does not produce a fabricated actionable threshold.
-15. Negative inventory is rejected or treated as a data-integrity failure.
-- Decimal to minor-unit conversions; range and exact-cent checks; half-cent `ROUND_HALF_UP`. Proposed pending confirmation: tests for rounding sale lines to cents before summing them; this order is not an approved business rule.
-- Sale idempotency for same/different payload; concurrent duplicate key.
+
+Additional planned unit/service test requirements:
+
+- Proposed pending confirmation: tests for rounding sale lines to cents before summing them; this order is not an approved business rule. Extend current monetary boundary tests only after the business rule is approved.
 - Returns, cancellation, and correction quantity caps; prior returns; net demand counts compensation exactly once.
-- Adjustment reason codes and physical-count difference semantics. Sale/generated-ISSUE and manual inventory movement actor attribution are implemented and covered by API, service, model, and migration tests; negative-balance prevention is covered by inventory service/API tests.
+- Adjustment reason codes and physical-count difference semantics remain outstanding.
 - Tracking UTC timestamp, idempotence, inactive products, and no stock mutation.
 - Reorder formula, exact 14-day boundary, 30-day window, actual elapsed days, future/backdated sales, missing config, zero values, inactive diagnostic, and final upward rounding to .001.
 - Purchasing transitions, version history, stale fingerprint, refresh requirement, concurrent approve/reject, and no side effect on inventory.
 - CSV normalization, duplicate SKU handling, invalid rows, explicit confirmation, and all-or-nothing behavior.
 - AI output validation and deterministic fallback without writes.
 
-### API and authorization tests
+### API and authorization tests for new endpoints
 
-- 401 without valid session and 403 for disallowed role across every business endpoint.
-- Owner-only product changes, inventory mutations, sales/compensations, tracking, staff, and purchase decisions.
-- Staff read-only inventory, line-level sales, dashboard, reorder, and approved reports.
-- Validation 422, missing resource 404, idempotency/stale/busy conflicts 409, and generic safe internal error response.
-- Pagination/order/date filters deterministic; Decimal API serialization accurate.
-- Idempotency key behavior via actual HTTP requests and replay responses (planned; the feature is not implemented).
+- 401 without a valid session and 403 for disallowed roles on each new business endpoint.
+- Owner/staff permissions for new compensation, tracking, dashboard, reorder, purchasing, and report routes according to approved policy.
+- Validation 422, missing resource 404, applicable idempotency/stale/busy conflicts 409, and generic safe internal error response.
+- Deterministic pagination/order/date filters and accurate Decimal serialization for new endpoints.
 
-### Database and migration tests
+### Future database and migration tests
 
 - Fresh install from revision zero and existing database copy upgrade produce equivalent schema.
-- SaleItem rounding discrepancy reconciliation; all monetary values convert to integer minor units exactly or migration aborts.
-- Preserve monetary values, sale totals, records, FKs, indexes, check constraints, and NULL historical actors during the sale actor-attribution migration.
+- Apply the tested exact monetary conversion and SaleItem line-total reconciliation safeguards to future monetary migrations; reject ambiguous values rather than rounding or truncating them silently.
+- For future data migrations, preserve applicable monetary values, totals, records, FKs, indexes, check constraints, and historical NULL actor values.
 - Missing lead time/safety state remains distinct from zero.
 - SQLite `foreign_keys` enabled on every application connection; post-migration FK integrity check.
 - Migration failure/restore strategy verified on a disposable copy; never use developer DB as test data.
 
-### Transaction/concurrency tests
+### Future transaction and concurrency tests
 
-- `BEGIN IMMEDIATE` occurs before relevant product/balance reads.
-- Sale/return/cancellation/correction changes across all related tables are atomic and fully roll back on any failure.
-- Concurrent sales cannot oversell; same idempotency key cannot create duplicate sales.
+- Extend transaction and concurrency coverage to future compensation/purchasing flows. Current tests cover serialized inventory writes, atomic sale/inventory updates, concurrent sale oversell protection, and actor-scoped sale-idempotency replay/conflict/concurrency.
 - Concurrent partial returns cannot exceed remaining quantity.
 - Competing purchase approvals cannot both make incompatible transitions.
-- Auth lookup uses a distinct short-lived session and leaves the business write session transaction-free.
 
-### Frontend and end-to-end tests
+### Real-browser and end-to-end verification
 
-- Login/logout, role-specific navigation, expiry, 401/403/conflict handling, accessible validation/loading/empty states.
-- Staff cannot reach mutation controls; direct API tests independently prove server enforcement.
-- E2E: create product, receive stock, record sale, inspect history, compute reorder, explain evidence, create/revise/approve purchase recommendation, export report.
+- Real-browser/manual checks for authentication, route navigation, responsive layouts, keyboard focus, and visual presentation.
+- Real-browser accessibility and screen-reader checks. Component assertions for ARIA attributes and focus do not establish assistive-technology verification.
+- Real-browser multi-tab verification of Web Locks, `localStorage` event propagation, and crash/reload recovery. Phase 10 evidence records test doubles only.
+- Browser E2E against a live backend. Milestone 2 evidence does not claim this was run.
+- Future end-to-end flows for sales, reorder recommendations, purchasing, and reports after those features are implemented.
 - Docker persistent database, migration process, backup integrity, and restore acceptance.
 
 ## Isolation and data safety
 
-Use temporary databases for tests. Migration tests operate on copies/fixtures, not the developer database. Avoid real credentials or personal business data. No test suite is run by this documentation task.
+Use temporary databases for tests. Migration tests operate on copies/fixtures, not the developer database. Avoid real credentials or personal business data. Record actual execution outcomes in the Codex evidence test results; this strategy describes coverage and verification boundaries, not a fresh test run.

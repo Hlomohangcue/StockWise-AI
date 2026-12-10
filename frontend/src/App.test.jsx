@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, render, screen } from '@testing-library/react'
+import { cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
 import App from './App.jsx'
 import { AuthProvider } from './auth/AuthProvider.jsx'
 import { useAuth } from './auth/useAuth.js'
 import { ApiError, authApi, SESSION_EXPIRED_EVENT } from './api/client.js'
+import { inventoryApi } from './api/inventory.js'
 
 vi.mock('./api/client.js', () => {
   class MockApiError extends Error {
@@ -27,8 +28,26 @@ vi.mock('./api/client.js', () => {
       logout: vi.fn(),
       changePassword: vi.fn(),
     },
+    apiRequest: vi.fn(),
   }
 })
+
+vi.mock('./api/inventory.js', () => ({
+  PRODUCT_PAGE_SIZE: 20,
+  MOVEMENT_PAGE_SIZE: 20,
+  inventoryApi: {
+    listProducts: vi.fn(),
+    getProduct: vi.fn(),
+    getBalance: vi.fn(),
+    getProductMovements: vi.fn(),
+    createProduct: vi.fn(),
+    updateProduct: vi.fn(),
+    deactivateProduct: vi.fn(),
+    receiveStock: vi.fn(),
+    issueStock: vi.fn(),
+    adjustStock: vi.fn(),
+  },
+}))
 
 function SessionRefreshButton() {
   const { restoreSession } = useAuth()
@@ -62,6 +81,23 @@ function renderApp(path = '/') {
   )
 }
 
+function createLockManager() {
+  const queues = new Map()
+  return {
+    request(name, _options, callback) {
+      const previous = queues.get(name) || Promise.resolve()
+      let release
+      const gate = new Promise((resolve) => { release = resolve })
+      const tail = previous.then(() => gate)
+      queues.set(name, tail)
+      return previous.then(callback).finally(() => {
+        release()
+        if (queues.get(name) === tail) queues.delete(name)
+      })
+    },
+  }
+}
+
 function identity(role = 'owner', mustChangePassword = false) {
   return {
     user_id: role === 'owner' ? 1 : 2,
@@ -71,17 +107,1084 @@ function identity(role = 'owner', mustChangePassword = false) {
   }
 }
 
+async function markTeaUnresolved(user) {
+  authApi.me.mockResolvedValue(identity('owner'))
+  inventoryApi.receiveStock.mockRejectedValueOnce(
+    new ApiError(null, 'The operation outcome is uncertain.', 'uncertain'),
+  )
+  renderApp('/app/inventory/products/5')
+  await screen.findByRole('heading', { name: 'Tea' })
+  await user.type(screen.getByLabelText('Quantity'), '1.000')
+  await user.click(screen.getByRole('button', { name: 'Review operation' }))
+  await user.click(screen.getByRole('button', { name: 'Confirm receive' }))
+  expect(await screen.findByText(/may already have been processed/)).not.toBeNull()
+  expect(inventoryApi.receiveStock).toHaveBeenCalledTimes(1)
+}
+
+function useTwoProductCatalogue() {
+  inventoryApi.listProducts.mockResolvedValue({
+    items: [
+      { id: 5, sku: 'SKU-5', name: 'Tea', category: 'Drinks', unit: 'kg', is_active: true },
+      { id: 6, sku: 'SKU-6', name: 'Flour', category: 'Baking', unit: 'kg', is_active: true },
+    ],
+    total: 2,
+    page: 1,
+    page_size: 20,
+    total_pages: 1,
+    has_next: false,
+    has_previous: false,
+  })
+  inventoryApi.getProduct.mockImplementation(async (id) => ({
+    id: Number(id),
+    sku: `SKU-${id}`,
+    name: id === '6' ? 'Flour' : 'Tea',
+    description: null,
+    category: null,
+    unit: 'kg',
+    cost_price: '1.00',
+    selling_price: '2.00',
+    reorder_level: 0,
+    safety_stock: 0,
+    lead_time_days: 0,
+    is_active: true,
+  }))
+  inventoryApi.getBalance.mockImplementation(async (id) => ({
+    product_id: Number(id), sku: `SKU-${id}`, name: id === '6' ? 'Flour' : 'Tea',
+    unit: 'kg', quantity_on_hand: `${id}.000`,
+  }))
+}
+
 afterEach(() => {
   cleanup()
   vi.restoreAllMocks()
+  sessionStorage.clear()
+  localStorage.clear()
+  delete navigator.locks
 })
 
 beforeEach(() => {
   vi.clearAllMocks()
+  sessionStorage.clear()
+  localStorage.clear()
+  Object.defineProperty(navigator, 'locks', { configurable: true, value: createLockManager() })
   authApi.me.mockRejectedValue(new ApiError(401, 'Authentication is required.'))
+  inventoryApi.listProducts.mockResolvedValue({
+    items: [], total: 0, page: 1, page_size: 20, total_pages: 0,
+    has_next: false, has_previous: false,
+  })
+  inventoryApi.getBalance.mockResolvedValue({ quantity_on_hand: '0.000' })
+  inventoryApi.getProduct.mockResolvedValue({
+    id: 5,
+    sku: 'SKU-5',
+    name: 'Tea',
+    description: 'Loose leaf tea',
+    category: 'Drinks',
+    unit: 'kg',
+    cost_price: '14.25',
+    selling_price: '19.99',
+    reorder_level: 2,
+    safety_stock: 1,
+    lead_time_days: 5,
+    is_active: true,
+  })
+  inventoryApi.getProductMovements.mockResolvedValue({
+    items: [], total: 0, page: 1, page_size: 20, total_pages: 0,
+    has_next: false, has_previous: false,
+  })
+  inventoryApi.createProduct.mockResolvedValue({ id: 5 })
+  inventoryApi.updateProduct.mockResolvedValue({
+    id: 5, sku: 'SKU-5', name: 'Tea', description: 'Loose leaf tea', category: 'Drinks',
+    unit: 'kg', cost_price: '14.25', selling_price: '19.99', reorder_level: 2,
+    safety_stock: 1, lead_time_days: 5, is_active: true,
+  })
+  inventoryApi.deactivateProduct.mockResolvedValue({ is_active: false })
+  inventoryApi.receiveStock.mockResolvedValue({
+    balance: { quantity_on_hand: '0.125', unit: 'kg' },
+    movement: { movement_type: 'RECEIVE', quantity: '0.125', quantity_before: '0.000', quantity_after: '0.125' },
+  })
+  inventoryApi.issueStock.mockResolvedValue({
+    balance: { quantity_on_hand: '0.000', unit: 'kg' },
+    movement: { movement_type: 'ISSUE', quantity: '0.125', quantity_before: '0.125', quantity_after: '0.000' },
+  })
+  inventoryApi.adjustStock.mockResolvedValue({
+    balance: { quantity_on_hand: '0.000', unit: 'kg' }, movement: null,
+  })
 })
 
 describe('StockWise authentication and access control', () => {
+  it.each(['owner', 'staff'])('%s can open the shared inventory catalogue', async (role) => {
+    authApi.me.mockResolvedValue(identity(role))
+    renderApp('/app/inventory')
+
+    expect(await screen.findByRole('heading', { name: 'Product catalogue' })).not.toBeNull()
+    expect(screen.getByRole('link', { name: 'Inventory' })).not.toBeNull()
+  })
+
+  it('shows product administration only to owners and blocks staff direct form routes', async () => {
+    authApi.me.mockResolvedValue(identity('staff'))
+    renderApp('/app/inventory')
+    expect(await screen.findByRole('heading', { name: 'Product catalogue' })).not.toBeNull()
+    expect(screen.queryByRole('link', { name: 'Add product' })).toBeNull()
+    cleanup()
+
+    renderApp('/app/inventory/products/new')
+    expect(await screen.findByRole('heading', { name: 'Welcome to StockWise' })).not.toBeNull()
+    expect(inventoryApi.createProduct).not.toHaveBeenCalled()
+  })
+
+  it('allows an owner to create a valid product and returns to its details', async () => {
+    const user = userEvent.setup()
+    authApi.me.mockResolvedValue(identity('owner'))
+    renderApp('/app/inventory/products/new')
+
+    await user.type(await screen.findByLabelText('SKU'), 'NEW-1')
+    await user.type(screen.getByLabelText('Name'), 'Green tea')
+    await user.type(screen.getByLabelText('Unit'), 'kg')
+    await user.type(screen.getByLabelText('Cost price'), '12.30')
+    await user.type(screen.getByLabelText('Selling price'), '15.40')
+    await user.click(screen.getByRole('button', { name: 'Create product' }))
+
+    await waitFor(() => expect(inventoryApi.createProduct).toHaveBeenCalledWith({
+      sku: 'NEW-1', name: 'Green tea', description: null, category: null, unit: 'kg',
+      cost_price: '12.30', selling_price: '15.40', reorder_level: 0,
+      safety_stock: 0, lead_time_days: 0, is_active: true,
+    }))
+    expect(await screen.findByRole('heading', { name: 'Tea' })).not.toBeNull()
+  })
+
+  it('validates the product creation fields without calling the API', async () => {
+    const user = userEvent.setup()
+    authApi.me.mockResolvedValue(identity('owner'))
+    renderApp('/app/inventory/products/new')
+    await screen.findByRole('heading', { name: 'Add product' })
+    await user.click(screen.getByRole('button', { name: 'Create product' }))
+    expect(await screen.findByRole('alert', { name: 'Validation errors' })).not.toBeNull()
+    const sku = screen.getByLabelText('SKU')
+    expect(sku.getAttribute('aria-invalid')).toBe('true')
+    expect(sku.getAttribute('aria-describedby')).toBe('product-sku-error')
+    expect(document.getElementById('product-sku-error').textContent).toMatch(/SKU is required/)
+    expect(document.activeElement).toBe(sku)
+    await user.tab()
+    expect(document.activeElement).toBe(screen.getByLabelText('Name'))
+    expect(inventoryApi.createProduct).not.toHaveBeenCalled()
+  })
+
+  it('clears corrected product field errors and focuses the first invalid decimal field', async () => {
+    const user = userEvent.setup()
+    authApi.me.mockResolvedValue(identity('owner'))
+    renderApp('/app/inventory/products/new')
+    await user.type(await screen.findByLabelText('SKU'), 'TEA-1')
+    await user.type(screen.getByLabelText('Name'), 'Tea')
+    await user.type(screen.getByLabelText('Unit'), 'kg')
+    await user.type(screen.getByLabelText('Cost price'), '1.234')
+    await user.type(screen.getByLabelText('Selling price'), '2.00')
+    await user.click(screen.getByRole('button', { name: 'Create product' }))
+
+    const cost = screen.getByLabelText('Cost price')
+    expect(cost.getAttribute('aria-invalid')).toBe('true')
+    expect(cost.getAttribute('aria-describedby')).toBe('product-cost_price-error')
+    expect(document.getElementById('product-cost_price-error').textContent).toMatch(/2 decimal places/)
+    expect(document.activeElement).toBe(cost)
+    await user.clear(cost)
+    await user.type(cost, '1.23')
+    expect(cost.getAttribute('aria-invalid')).toBeNull()
+    expect(cost.getAttribute('aria-describedby')).toBeNull()
+    expect(screen.queryByText(/Cost price must be/)).toBeNull()
+  })
+
+  it('shows a missing product error instead of offering an empty edit form', async () => {
+    authApi.me.mockResolvedValue(identity('owner'))
+    inventoryApi.getProduct.mockRejectedValue(new ApiError(404, 'Product not found.'))
+    renderApp('/app/inventory/products/999/edit')
+    expect(await screen.findByRole('heading', { name: 'Product unavailable' })).not.toBeNull()
+    expect(screen.queryByRole('button', { name: 'Save changes' })).toBeNull()
+  })
+
+  it('handles server validation details and session expiry during product creation', async () => {
+    const user = userEvent.setup()
+    authApi.me.mockResolvedValue(identity('owner'))
+    inventoryApi.createProduct.mockRejectedValueOnce(new ApiError(422, 'selling_price: Ensure this value is greater than or equal to 0.'))
+    renderApp('/app/inventory/products/new')
+    await user.type(await screen.findByLabelText('SKU'), 'VALID-1')
+    await user.type(screen.getByLabelText('Name'), 'Valid product')
+    await user.type(screen.getByLabelText('Unit'), 'each')
+    await user.type(screen.getByLabelText('Cost price'), '1.20')
+    await user.type(screen.getByLabelText('Selling price'), '2.30')
+    await user.click(screen.getByRole('button', { name: 'Create product' }))
+    expect(await screen.findByText(/server rejected one or more values/)).not.toBeNull()
+    const sellingPrice = screen.getByLabelText('Selling price')
+    expect(sellingPrice.getAttribute('aria-invalid')).toBe('true')
+    expect(sellingPrice.getAttribute('aria-describedby')).toBe('product-selling_price-error')
+    expect(document.getElementById('product-selling_price-error').textContent).toMatch(/greater than or equal to 0/)
+    inventoryApi.createProduct.mockRejectedValueOnce(new ApiError(401, 'Authentication is required.'))
+    await user.click(screen.getByRole('button', { name: 'Create product' }))
+    expect(await screen.findByText(/Your session has expired/)).not.toBeNull()
+    window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT))
+    expect(await screen.findByRole('heading', { name: 'Welcome back' })).not.toBeNull()
+  })
+
+  it('submits only changed edit fields and sends null to clear nullable values', async () => {
+    const user = userEvent.setup()
+    authApi.me.mockResolvedValue(identity('owner'))
+    renderApp('/app/inventory/products/5/edit')
+    await screen.findByDisplayValue('Tea')
+    await user.clear(screen.getByLabelText('Name'))
+    await user.type(screen.getByLabelText('Name'), 'Green tea')
+    await user.clear(screen.getByLabelText('Description'))
+    await user.click(screen.getByRole('button', { name: 'Save changes' }))
+    await waitFor(() => expect(inventoryApi.updateProduct).toHaveBeenCalledWith('5', {
+      name: 'Green tea', description: null,
+    }))
+  })
+
+  it('displays duplicate SKU and locked unit conflicts without dropping the unit change', async () => {
+    const user = userEvent.setup()
+    authApi.me.mockResolvedValue(identity('owner'))
+    inventoryApi.updateProduct.mockRejectedValueOnce(new ApiError(409, 'A product with this SKU already exists.'))
+      .mockRejectedValueOnce(new ApiError(409, 'Product unit cannot be changed after inventory history exists.'))
+    renderApp('/app/inventory/products/5/edit')
+    await screen.findByDisplayValue('Tea')
+    await user.clear(screen.getByLabelText('SKU'))
+    await user.type(screen.getByLabelText('SKU'), 'DUP')
+    await user.click(screen.getByRole('button', { name: 'Save changes' }))
+    expect(await screen.findByText(/SKU is already in use/)).not.toBeNull()
+    await user.clear(screen.getByLabelText('Unit'))
+    await user.type(screen.getByLabelText('Unit'), 'box')
+    await user.click(screen.getByRole('button', { name: 'Save changes' }))
+    expect(await screen.findByText(/unit could not be changed/)).not.toBeNull()
+    expect(inventoryApi.updateProduct).toHaveBeenLastCalledWith('5', expect.objectContaining({ unit: 'box' }))
+  })
+
+  it('confirms deactivation and supports reactivation with successful product refresh', async () => {
+    const user = userEvent.setup()
+    authApi.me.mockResolvedValue(identity('owner'))
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    renderApp('/app/inventory/products/5')
+    await screen.findByRole('heading', { name: 'Tea' })
+    await user.click(screen.getByRole('button', { name: 'Deactivate product' }))
+    expect(confirm).toHaveBeenCalled()
+    expect(inventoryApi.deactivateProduct).not.toHaveBeenCalled()
+
+    confirm.mockReturnValue(true)
+    inventoryApi.deactivateProduct.mockResolvedValueOnce({
+      id: 5, sku: 'SKU-5', name: 'Tea', description: null, category: null, unit: 'kg',
+      cost_price: '14.25', selling_price: '19.99', reorder_level: 2, safety_stock: 1,
+      lead_time_days: 5, is_active: false,
+    })
+    await user.click(screen.getByRole('button', { name: 'Deactivate product' }))
+    expect(await screen.findByText(/Existing stock and movement history were preserved/)).not.toBeNull()
+    expect(screen.getByRole('button', { name: 'Reactivate product' })).not.toBeNull()
+    await user.click(screen.getByRole('button', { name: 'Reactivate product' }))
+    expect(inventoryApi.updateProduct).toHaveBeenCalledWith('5', { is_active: true })
+  })
+
+  it('loads product balances for the visible page and formats decimal values without arithmetic', async () => {
+    authApi.me.mockResolvedValue(identity('owner'))
+    inventoryApi.listProducts.mockResolvedValue({
+      items: [{ id: 5, sku: 'SKU-5', name: 'Tea', category: 'Drinks', unit: 'kg', is_active: true }],
+      total: 1, page: 1, page_size: 20, total_pages: 1, has_next: false, has_previous: false,
+    })
+    inventoryApi.getBalance.mockResolvedValue({ quantity_on_hand: '12345678901.007' })
+    renderApp('/app/inventory')
+
+    expect(await screen.findByText('12345678901.007')).not.toBeNull()
+    expect(inventoryApi.listProducts).toHaveBeenCalledWith({
+      page: 1, page_size: 20, is_active: undefined, signal: expect.any(AbortSignal),
+    })
+    expect(inventoryApi.getBalance).toHaveBeenCalledWith(5, { signal: expect.any(AbortSignal) })
+    expect(screen.getByText('Drinks')).not.toBeNull()
+    expect(screen.getByText('kg', { selector: 'span.catalogue-unit-inline' })).not.toBeNull()
+    expect(screen.queryByRole('searchbox')).toBeNull()
+    expect(screen.queryByRole('button', { name: /add product|receive stock|issue stock|adjust stock/i })).toBeNull()
+  })
+
+  it('loads balances only for products on the current page with bounded concurrency', async () => {
+    authApi.me.mockResolvedValue(identity('staff'))
+    const products = Array.from({ length: 20 }, (_, index) => ({
+      id: index + 1,
+      sku: `SKU-${index + 1}`,
+      name: `Product ${index + 1}`,
+      category: null,
+      unit: 'each',
+      is_active: true,
+    }))
+    inventoryApi.listProducts.mockResolvedValue({
+      items: products, total: 25, page: 1, page_size: 20, total_pages: 2,
+      has_next: true, has_previous: false,
+    })
+    const requested = []
+    let activeRequests = 0
+    let maxActiveRequests = 0
+    inventoryApi.getBalance.mockImplementation(async (productId) => {
+      activeRequests += 1
+      maxActiveRequests = Math.max(maxActiveRequests, activeRequests)
+      requested.push(productId)
+      await Promise.resolve()
+      activeRequests -= 1
+      return { quantity_on_hand: '1.000' }
+    })
+    renderApp('/app/inventory')
+
+    await waitFor(() => expect(requested).toHaveLength(20))
+    expect(requested).toEqual(products.map(({ id }) => id))
+    expect(inventoryApi.getBalance).toHaveBeenCalledTimes(20)
+    expect(maxActiveRequests).toBeLessThanOrEqual(4)
+    expect(screen.getByRole('button', { name: 'Next' }).disabled).toBe(false)
+  })
+
+  it('shows a loading status while the product request is pending', async () => {
+    authApi.me.mockResolvedValue(identity('owner'))
+    let resolveProducts
+    inventoryApi.listProducts.mockReturnValue(new Promise((resolve) => { resolveProducts = resolve }))
+    renderApp('/app/inventory')
+
+    await screen.findByRole('heading', { name: 'Product catalogue' })
+    expect(screen.getByText('Loading products and balances…')).not.toBeNull()
+    resolveProducts({
+      items: [], total: 0, page: 1, page_size: 20, total_pages: 0,
+      has_next: false, has_previous: false,
+    })
+    expect(await screen.findByRole('heading', { name: 'No products found' })).not.toBeNull()
+  })
+
+  it('filters by backend activity parameter and paginates', async () => {
+    const user = userEvent.setup()
+    authApi.me.mockResolvedValue(identity('staff'))
+    inventoryApi.listProducts
+      .mockResolvedValueOnce({
+        items: [{ id: 1, sku: 'A', name: 'Active item', category: null, unit: 'each', is_active: true }],
+        total: 21, page: 1, page_size: 20, total_pages: 2, has_next: true, has_previous: false,
+      })
+      .mockResolvedValueOnce({
+        items: [{ id: 21, sku: 'U', name: 'Next page item', category: null, unit: 'each', is_active: true }],
+        total: 21, page: 2, page_size: 20, total_pages: 2, has_next: false, has_previous: true,
+      })
+      .mockResolvedValue({
+        items: [], total: 0, page: 1, page_size: 20, total_pages: 0, has_next: false, has_previous: false,
+      })
+    renderApp('/app/inventory')
+    await screen.findByText('Active item')
+
+    await user.click(screen.getByRole('button', { name: 'Next' }))
+    expect(await screen.findByText('Page 2 of 2')).not.toBeNull()
+    expect(inventoryApi.listProducts).toHaveBeenLastCalledWith({
+      page: 2, page_size: 20, is_active: undefined, signal: expect.any(AbortSignal),
+    })
+
+    await user.selectOptions(screen.getByLabelText('Filter products by activity'), 'inactive')
+    expect(await screen.findByRole('heading', { name: 'No products found' })).not.toBeNull()
+    expect(inventoryApi.listProducts).toHaveBeenLastCalledWith({
+      page: 1, page_size: 20, is_active: false, signal: expect.any(AbortSignal),
+    })
+  })
+
+  it('shows empty, loading, error, and session-expiry states', async () => {
+    authApi.me.mockResolvedValue(identity('owner'))
+    inventoryApi.listProducts.mockRejectedValueOnce(new ApiError(503, 'Server error.'))
+    renderApp('/app/inventory')
+    expect(await screen.findByRole('alert')).not.toBeNull()
+
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Try again' }))
+    expect(await screen.findByRole('heading', { name: 'No products found' })).not.toBeNull()
+
+    window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT))
+    expect(await screen.findByText('Your session has expired. Please sign in again.')).not.toBeNull()
+    expect(await screen.findByRole('heading', { name: 'Welcome back' })).not.toBeNull()
+  })
+
+  it.each(['owner', 'staff'])('%s can open product details with read-only movement history', async (role) => {
+    const user = userEvent.setup()
+    authApi.me.mockResolvedValue(identity(role))
+    inventoryApi.listProducts.mockResolvedValue({
+      items: [{ id: 5, sku: 'SKU-5', name: 'Tea', category: 'Drinks', unit: 'kg', is_active: true }],
+      total: 1, page: 1, page_size: 20, total_pages: 1, has_next: false, has_previous: false,
+    })
+    inventoryApi.getBalance.mockResolvedValue({ quantity_on_hand: '12345678999.999' })
+    inventoryApi.getProductMovements.mockResolvedValue({
+      items: [
+        {
+          id: 3, product_id: 5, movement_type: 'RECEIVE', quantity: '0.001',
+          quantity_before: '12345678999.998', quantity_after: '12345678999.999',
+          reason: 'Delivery', reference: 'GRN-8', created_at: '2026-12-08T10:00:00',
+        },
+        {
+          id: 2, product_id: 5, movement_type: 'ISSUE', quantity: '2.125',
+          quantity_before: '12345679002.123', quantity_after: '12345678999.998',
+          reason: 'Sale', reference: null, created_at: '2026-12-08T09:00:00',
+        },
+        {
+          id: 1, product_id: 5, movement_type: 'ADJUSTMENT', quantity: '0.500',
+          quantity_before: '12345679002.623', quantity_after: '12345679002.123',
+          reason: null, reference: 'COUNT-1', created_at: '2026-12-08T08:00:00',
+        },
+      ],
+      total: 3, page: 1, page_size: 20, total_pages: 1, has_next: false, has_previous: false,
+    })
+    renderApp('/app/inventory')
+
+    await user.click(await screen.findByRole('link', { name: 'Tea' }))
+    expect(await screen.findByRole('heading', { name: 'Tea' })).not.toBeNull()
+    expect(screen.getByText('SKU SKU-5')).not.toBeNull()
+    expect(screen.getByText('Loose leaf tea')).not.toBeNull()
+    expect(screen.getByText('Drinks')).not.toBeNull()
+    expect(screen.getAllByText('12345678999.999').length).toBeGreaterThan(0)
+    expect(screen.getByText('14.25')).not.toBeNull()
+    expect(screen.getByText('19.99')).not.toBeNull()
+    expect(screen.getByText('RECEIVE')).not.toBeNull()
+    expect(screen.getByText('ISSUE')).not.toBeNull()
+    expect(screen.getByText('ADJUSTMENT')).not.toBeNull()
+    expect(
+      screen.getAllByRole('row').slice(1).map((row) => row.querySelector('.movement-type').textContent),
+    ).toEqual(['RECEIVE', 'ISSUE', 'ADJUSTMENT'])
+    expect(screen.getByText('GRN-8')).not.toBeNull()
+    expect(screen.getByText('Delivery')).not.toBeNull()
+    expect(inventoryApi.getProduct).toHaveBeenCalledWith('5', { signal: expect.any(AbortSignal) })
+    expect(inventoryApi.getProductMovements).toHaveBeenCalledWith('5', {
+      page: 1, page_size: 20, signal: expect.any(AbortSignal),
+    })
+    expect(screen.getByRole('link', { name: '← Back to catalogue' })).not.toBeNull()
+    if (role === 'staff') {
+      expect(screen.queryByRole('link', { name: 'Edit product' })).toBeNull()
+      expect(screen.queryByRole('button', { name: /deactivate|reactivate|receive stock|issue stock|adjust stock/i })).toBeNull()
+      expect(screen.queryByRole('heading', { name: 'Record stock movement' })).toBeNull()
+    } else {
+      expect(screen.getByRole('link', { name: 'Edit product' })).not.toBeNull()
+      expect(screen.getByRole('button', { name: 'Deactivate product' })).not.toBeNull()
+      expect(screen.getByRole('heading', { name: 'Record stock movement' })).not.toBeNull()
+    }
+  })
+
+  it('reviews a receive, submits decimal strings once, then refreshes balance and history', async () => {
+    const user = userEvent.setup()
+    authApi.me.mockResolvedValue(identity('owner'))
+    inventoryApi.getBalance
+      .mockResolvedValueOnce({ product_id: 5, sku: 'SKU-5', name: 'Tea', unit: 'kg', quantity_on_hand: '10.000' })
+      .mockResolvedValueOnce({ product_id: 5, sku: 'SKU-5', name: 'Tea', unit: 'kg', quantity_on_hand: '10.125' })
+    inventoryApi.receiveStock.mockResolvedValueOnce({
+      balance: { product_id: 5, sku: 'SKU-5', name: 'Tea', unit: 'kg', quantity_on_hand: '10.125' },
+      movement: { id: 10, movement_type: 'RECEIVE', quantity: '0.125', quantity_before: '10.000', quantity_after: '10.125' },
+    })
+    renderApp('/app/inventory/products/5')
+    await screen.findByRole('heading', { name: 'Tea' })
+    expect(screen.getAllByText('10.000 kg').length).toBeGreaterThan(0)
+    await user.type(screen.getByLabelText('Quantity'), '0.125')
+    await user.type(screen.getByLabelText('Reason'), 'Delivery')
+    await user.type(screen.getByLabelText('Reference (optional)'), 'GRN-12')
+    await user.click(screen.getByRole('button', { name: 'Review operation' }))
+    expect(await screen.findByRole('heading', { name: 'Review before confirmation' })).not.toBeNull()
+    expect(inventoryApi.receiveStock).not.toHaveBeenCalled()
+    await user.click(screen.getByRole('button', { name: 'Confirm receive' }))
+    await waitFor(() => expect(inventoryApi.receiveStock).toHaveBeenCalledTimes(1))
+    expect(inventoryApi.receiveStock).toHaveBeenCalledWith({
+      product_id: 5, quantity: '0.125', reason: 'Delivery', reference: 'GRN-12',
+    })
+    expect(await screen.findByText(/RECEIVE: 0\.125 \(10\.000 → 10\.125\)/)).not.toBeNull()
+    await waitFor(() => expect(inventoryApi.getBalance).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(inventoryApi.getProductMovements).toHaveBeenCalledTimes(2))
+    expect(screen.getAllByText('10.125 kg').length).toBeGreaterThan(0)
+  })
+
+  it('rejects overprecision locally and explains an issue conflict without suggesting negative stock', async () => {
+    const user = userEvent.setup()
+    authApi.me.mockResolvedValue(identity('owner'))
+    inventoryApi.issueStock.mockRejectedValueOnce(new ApiError(409, 'Inventory is being updated or the requested stock is unavailable. Retry the operation.'))
+    renderApp('/app/inventory/products/5')
+    await screen.findByRole('heading', { name: 'Tea' })
+    await user.selectOptions(screen.getByLabelText('Stock operation'), 'issue')
+    await user.type(screen.getByLabelText('Quantity'), '1.0001')
+    await user.click(screen.getByRole('button', { name: 'Review operation' }))
+    await waitFor(() => expect(screen.getAllByText(/no more than three decimal places/).length).toBeGreaterThanOrEqual(2))
+    const quantity = screen.getByLabelText('Quantity')
+    expect(quantity.getAttribute('aria-invalid')).toBe('true')
+    expect(quantity.getAttribute('aria-describedby')).toBe('stock-5-quantity-error')
+    expect(document.activeElement).toBe(quantity)
+    expect(inventoryApi.issueStock).not.toHaveBeenCalled()
+    await user.clear(screen.getByLabelText('Quantity'))
+    await user.type(screen.getByLabelText('Quantity'), '0.125')
+    expect(quantity.getAttribute('aria-invalid')).toBeNull()
+    await user.click(screen.getByRole('button', { name: 'Review operation' }))
+    await user.click(screen.getByRole('button', { name: 'Confirm issue' }))
+    expect(await screen.findByText(/may be insufficient.*Stock cannot become negative/)).not.toBeNull()
+    expect(inventoryApi.issueStock).toHaveBeenCalledWith({ product_id: 5, quantity: '0.125' })
+    expect(inventoryApi.getBalance).toHaveBeenCalledTimes(1)
+    await user.click(screen.getByRole('button', { name: 'Refresh balance' }))
+    await waitFor(() => expect(inventoryApi.getBalance).toHaveBeenCalledTimes(2))
+  })
+
+  it('shows a focused, field-associated required quantity error', async () => {
+    const user = userEvent.setup()
+    authApi.me.mockResolvedValue(identity('owner'))
+    renderApp('/app/inventory/products/5')
+    await screen.findByRole('heading', { name: 'Tea' })
+    await user.click(screen.getByRole('button', { name: 'Review operation' }))
+    const quantity = screen.getByLabelText('Quantity')
+    expect(quantity.getAttribute('aria-invalid')).toBe('true')
+    expect(quantity.getAttribute('aria-describedby')).toBe('stock-5-quantity-error')
+    expect(document.getElementById('stock-5-quantity-error').textContent).toMatch(/greater than zero/)
+    expect(document.activeElement).toBe(quantity)
+    expect(inventoryApi.receiveStock).not.toHaveBeenCalled()
+  })
+
+  it('issues an allowed quantity and displays the backend-confirmed nonnegative balance', async () => {
+    const user = userEvent.setup()
+    authApi.me.mockResolvedValue(identity('owner'))
+    inventoryApi.getBalance.mockResolvedValueOnce({
+      product_id: 5, sku: 'SKU-5', name: 'Tea', unit: 'kg', quantity_on_hand: '0.500',
+    }).mockResolvedValueOnce({
+      product_id: 5, sku: 'SKU-5', name: 'Tea', unit: 'kg', quantity_on_hand: '0.375',
+    })
+    inventoryApi.issueStock.mockResolvedValueOnce({
+      balance: { product_id: 5, sku: 'SKU-5', name: 'Tea', unit: 'kg', quantity_on_hand: '0.375' },
+      movement: { id: 11, movement_type: 'ISSUE', quantity: '0.125', quantity_before: '0.500', quantity_after: '0.375' },
+    })
+    renderApp('/app/inventory/products/5')
+    await screen.findByRole('heading', { name: 'Tea' })
+    await user.selectOptions(screen.getByLabelText('Stock operation'), 'issue')
+    await user.type(screen.getByLabelText('Quantity'), '0.125')
+    await user.click(screen.getByRole('button', { name: 'Review operation' }))
+    await user.click(screen.getByRole('button', { name: 'Confirm issue' }))
+    expect(inventoryApi.issueStock).toHaveBeenCalledWith({ product_id: 5, quantity: '0.125' })
+    expect(await screen.findByText(/ISSUE: 0\.125 \(0\.500 → 0\.375\)/)).not.toBeNull()
+    await waitFor(() => expect(inventoryApi.getProductMovements).toHaveBeenCalledTimes(2))
+    expect(screen.getAllByText('0.375 kg').length).toBeGreaterThan(0)
+  })
+
+  it('keeps an earlier balance refresh from overwriting the successful operation balance', async () => {
+    const user = userEvent.setup()
+    authApi.me.mockResolvedValue(identity('owner'))
+    let resolveEarlierRefresh
+    inventoryApi.getBalance
+      .mockResolvedValueOnce({ quantity_on_hand: '0.000', unit: 'kg' })
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveEarlierRefresh = resolve }))
+      .mockResolvedValueOnce({ quantity_on_hand: '10.000', unit: 'kg' })
+    inventoryApi.receiveStock.mockResolvedValueOnce({
+      balance: { product_id: 5, sku: 'SKU-5', name: 'Tea', unit: 'kg', quantity_on_hand: '10.000' },
+      movement: { id: 20, movement_type: 'RECEIVE', quantity: '10.000', quantity_before: '0.000', quantity_after: '10.000' },
+    })
+    renderApp('/app/inventory/products/5')
+    await screen.findByRole('heading', { name: 'Tea' })
+
+    await user.click(screen.getByRole('button', { name: 'Refresh balance' }))
+    await waitFor(() => expect(inventoryApi.getBalance).toHaveBeenCalledTimes(2))
+    await user.type(screen.getByLabelText('Quantity'), '10.000')
+    await user.click(screen.getByRole('button', { name: 'Review operation' }))
+    await user.click(screen.getByRole('button', { name: 'Confirm receive' }))
+    expect(await screen.findByText(/New balance: 10\.000 kg/)).not.toBeNull()
+    await waitFor(() => expect(inventoryApi.getBalance).toHaveBeenCalledTimes(3))
+
+    resolveEarlierRefresh({ quantity_on_hand: '1.000', unit: 'kg' })
+    await waitFor(() => expect(screen.getAllByText('10.000 kg').length).toBeGreaterThan(0))
+    expect(screen.queryByText('1.000 kg')).toBeNull()
+  })
+
+  it('does not apply an outstanding balance refresh after product details unmount', async () => {
+    const user = userEvent.setup()
+    authApi.me.mockResolvedValue(identity('owner'))
+    let resolveRefresh
+    inventoryApi.getBalance
+      .mockResolvedValueOnce({ quantity_on_hand: '0.000', unit: 'kg' })
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveRefresh = resolve }))
+    const view = renderApp('/app/inventory/products/5')
+    await screen.findByRole('heading', { name: 'Tea' })
+    await user.click(screen.getByRole('button', { name: 'Refresh balance' }))
+    await waitFor(() => expect(inventoryApi.getBalance).toHaveBeenCalledTimes(2))
+
+    view.unmount()
+    resolveRefresh({ quantity_on_hand: '8.000', unit: 'kg' })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(inventoryApi.getBalance).toHaveBeenCalledTimes(2)
+  })
+
+  it('requires an adjustment reason, accepts a zero target and renders a no-change response', async () => {
+    const user = userEvent.setup()
+    authApi.me.mockResolvedValue(identity('owner'))
+    inventoryApi.adjustStock.mockResolvedValueOnce({
+      balance: { product_id: 5, sku: 'SKU-5', name: 'Tea', unit: 'kg', quantity_on_hand: '0.000' },
+      movement: null,
+    })
+    renderApp('/app/inventory/products/5')
+    await screen.findByRole('heading', { name: 'Tea' })
+    await user.selectOptions(screen.getByLabelText('Stock operation'), 'adjustment')
+    await user.type(screen.getByLabelText('Target balance'), '0.000')
+    await user.click(screen.getByRole('button', { name: 'Review operation' }))
+    await waitFor(() => expect(screen.getAllByText(/A reason is required/).length).toBeGreaterThanOrEqual(2))
+    const reason = screen.getByLabelText('Reason')
+    expect(reason.getAttribute('aria-invalid')).toBe('true')
+    expect(reason.getAttribute('aria-describedby')).toBe('stock-5-reason-error')
+    expect(document.activeElement).toBe(reason)
+    expect(inventoryApi.adjustStock).not.toHaveBeenCalled()
+    await user.type(screen.getByLabelText('Reason'), 'Count confirmed')
+    expect(reason.getAttribute('aria-invalid')).toBeNull()
+    await user.click(screen.getByRole('button', { name: 'Review operation' }))
+    expect(await screen.findByRole('heading', { name: 'Review before confirmation' })).not.toBeNull()
+    await user.click(screen.getByRole('button', { name: 'Confirm adjustment' }))
+    expect(inventoryApi.adjustStock).toHaveBeenCalledWith({
+      product_id: 5, target_quantity: '0.000', reason: 'Count confirmed',
+    })
+    expect(await screen.findByText(/no movement was recorded/)).not.toBeNull()
+    await waitFor(() => expect(inventoryApi.getProductMovements).toHaveBeenCalledTimes(2))
+  })
+
+  it('records an adjustment to a new target balance using the backend movement result', async () => {
+    const user = userEvent.setup()
+    authApi.me.mockResolvedValue(identity('owner'))
+    inventoryApi.adjustStock.mockResolvedValueOnce({
+      balance: { product_id: 5, sku: 'SKU-5', name: 'Tea', unit: 'kg', quantity_on_hand: '3.250' },
+      movement: { id: 12, movement_type: 'ADJUSTMENT', quantity: '3.250', quantity_before: '0.000', quantity_after: '3.250' },
+    })
+    renderApp('/app/inventory/products/5')
+    await screen.findByRole('heading', { name: 'Tea' })
+    await user.selectOptions(screen.getByLabelText('Stock operation'), 'adjustment')
+    await user.type(screen.getByLabelText('Target balance'), '3.250')
+    await user.type(screen.getByLabelText('Reason'), 'Opening count')
+    await user.click(screen.getByRole('button', { name: 'Review operation' }))
+    await user.click(screen.getByRole('button', { name: 'Confirm adjustment' }))
+    expect(inventoryApi.adjustStock).toHaveBeenCalledWith({
+      product_id: 5, target_quantity: '3.250', reason: 'Opening count',
+    })
+    expect(await screen.findByText(/ADJUSTMENT: 3\.250 \(0\.000 → 3\.250\)/)).not.toBeNull()
+    await waitFor(() => expect(inventoryApi.getProductMovements).toHaveBeenCalledTimes(2))
+  })
+
+  it('prevents duplicate submissions while a stock operation is pending', async () => {
+    const user = userEvent.setup()
+    authApi.me.mockResolvedValue(identity('owner'))
+    let resolveReceive
+    inventoryApi.receiveStock.mockReturnValue(new Promise((resolve) => { resolveReceive = resolve }))
+    renderApp('/app/inventory/products/5')
+    await screen.findByRole('heading', { name: 'Tea' })
+    await user.type(screen.getByLabelText('Quantity'), '1.000')
+    await user.click(screen.getByRole('button', { name: 'Review operation' }))
+    await user.click(screen.getByRole('button', { name: 'Confirm receive' }))
+    expect(await screen.findByRole('button', { name: 'Submitting…' })).toHaveProperty('disabled', true)
+    expect(inventoryApi.receiveStock).toHaveBeenCalledTimes(1)
+    resolveReceive({
+      balance: { product_id: 5, sku: 'SKU-5', name: 'Tea', unit: 'kg', quantity_on_hand: '1.000' },
+      movement: { movement_type: 'RECEIVE', quantity: '1.000', quantity_before: '0.000', quantity_after: '1.000' },
+    })
+    expect(await screen.findByText(/New balance: 1\.000 kg/)).not.toBeNull()
+  })
+
+  it('distinguishes server validation and network errors from confirmed operations', async () => {
+    const user = userEvent.setup()
+    authApi.me.mockResolvedValue(identity('owner'))
+    inventoryApi.getBalance.mockResolvedValue({
+      product_id: 5, sku: 'SKU-5', name: 'Tea', unit: 'kg', quantity_on_hand: '0.000',
+    })
+    inventoryApi.receiveStock
+      .mockRejectedValueOnce(new ApiError(422, 'quantity: Quantity must be positive.'))
+      .mockRejectedValueOnce(new ApiError(null, 'StockWise could not be reached; the operation outcome is uncertain.', 'uncertain'))
+    renderApp('/app/inventory/products/5')
+    await screen.findByRole('heading', { name: 'Tea' })
+    await user.type(screen.getByLabelText('Quantity'), '1.000')
+    await user.click(screen.getByRole('button', { name: 'Review operation' }))
+    await user.click(screen.getByRole('button', { name: 'Confirm receive' }))
+    expect(await screen.findByText(/server rejected the operation/)).not.toBeNull()
+    expect(screen.getByLabelText('Quantity').getAttribute('aria-invalid')).toBe('true')
+    expect(screen.getByLabelText('Quantity').getAttribute('aria-describedby')).toBe('stock-5-quantity-error')
+    expect(document.getElementById('stock-5-quantity-error').textContent).toMatch(/Quantity must be positive/)
+    await user.click(screen.getByRole('button', { name: 'Review operation' }))
+    await user.click(screen.getByRole('button', { name: 'Confirm receive' }))
+    expect(await screen.findByText(/may already have been processed.*Do not submit it again immediately.*Refresh the product balance and movement history/)).not.toBeNull()
+    expect(screen.getByRole('button', { name: 'Confirm receive' }).disabled).toBe(true)
+    expect(inventoryApi.receiveStock).toHaveBeenCalledTimes(2)
+    expect(inventoryApi.getBalance).toHaveBeenCalledTimes(1)
+
+    await user.click(screen.getByRole('button', { name: 'Refresh balance and movement history' }))
+    expect(await screen.findByText(/Balance and movement history were refreshed/)).not.toBeNull()
+    expect(inventoryApi.getBalance).toHaveBeenCalledTimes(2)
+    expect(inventoryApi.getProductMovements).toHaveBeenCalledTimes(2)
+    expect(screen.getByRole('button', { name: 'Confirm receive' }).disabled).toBe(false)
+    expect(inventoryApi.receiveStock).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps an uncertain product locked through repeated navigation without retrying the POST', async () => {
+    const user = userEvent.setup()
+    useTwoProductCatalogue()
+    await markTeaUnresolved(user)
+
+    for (let visit = 0; visit < 2; visit += 1) {
+      await user.click(screen.getByRole('link', { name: /Back to catalogue/ }))
+      await user.click(await screen.findByRole('link', { name: 'Tea' }))
+      expect(await screen.findByRole('heading', { name: 'Tea' })).not.toBeNull()
+      expect(screen.getByLabelText('Stock operation').disabled).toBe(true)
+      expect(screen.getByRole('button', { name: 'Review operation' }).disabled).toBe(true)
+    }
+    expect(inventoryApi.receiveStock).toHaveBeenCalledTimes(1)
+  })
+
+  it('persists an uncertain product id and restores the guard after an app remount', async () => {
+    const user = userEvent.setup()
+    await markTeaUnresolved(user)
+    expect(JSON.parse(localStorage.getItem('stockwise.inventory.operations.v1')).operations).toMatchObject([
+      { productId: '5', status: 'uncertain' },
+    ])
+
+    cleanup()
+    authApi.me.mockResolvedValue(identity('owner'))
+    renderApp('/app/inventory/products/5')
+    expect(await screen.findByRole('heading', { name: 'Tea' })).not.toBeNull()
+    expect(screen.getByLabelText('Stock operation').disabled).toBe(true)
+    expect(screen.getByRole('button', { name: 'Review operation' }).disabled).toBe(true)
+    expect(inventoryApi.receiveStock).toHaveBeenCalledTimes(1)
+  })
+
+  it('updates a tab when another tab writes a shared product reservation', async () => {
+    authApi.me.mockResolvedValue(identity('owner'))
+    const user = userEvent.setup()
+    renderApp('/app/inventory/products/5')
+    await screen.findByRole('heading', { name: 'Tea' })
+    localStorage.setItem('stockwise.inventory.operations.v1', JSON.stringify({
+      version: 1,
+      operations: [{ productId: '5', operationId: 'other-tab-operation', status: 'pending' }],
+    }))
+    window.dispatchEvent(new StorageEvent('storage', {
+      key: 'stockwise.inventory.operations.v1',
+      newValue: localStorage.getItem('stockwise.inventory.operations.v1'),
+    }))
+    await waitFor(() => expect(screen.getByLabelText('Stock operation').disabled).toBe(true))
+    expect(await screen.findByText(/submitting in another tab, or that tab closed/i)).not.toBeNull()
+    await user.type(screen.getByLabelText('Quantity'), '1.000')
+    expect(inventoryApi.receiveStock).not.toHaveBeenCalled()
+  })
+
+  it('restores multiple unresolved products independently and clears only the reconciled id', async () => {
+    useTwoProductCatalogue()
+    sessionStorage.setItem('stockwise.inventory.unresolved-products.v1', '["5","6"]')
+    authApi.me.mockResolvedValue(identity('owner'))
+    const user = userEvent.setup()
+    renderApp('/app/inventory/products/5')
+    expect(await screen.findByRole('heading', { name: 'Tea' })).not.toBeNull()
+    await user.click(screen.getByRole('button', { name: 'Refresh balance and movement history' }))
+    expect(await screen.findByText(/Balance and movement history were refreshed/)).not.toBeNull()
+    expect(sessionStorage.getItem('stockwise.inventory.unresolved-products.v1')).toBe('["6"]')
+    expect(JSON.parse(localStorage.getItem('stockwise.inventory.operations.v1')).operations).toMatchObject([
+      { productId: '6', status: 'uncertain' },
+    ])
+    expect(screen.getByLabelText('Stock operation').disabled).toBe(false)
+
+    await user.click(screen.getByRole('link', { name: /Back to catalogue/ }))
+    await user.click(await screen.findByRole('link', { name: 'Flour' }))
+    expect(await screen.findByRole('heading', { name: 'Flour' })).not.toBeNull()
+    expect(screen.getByLabelText('Stock operation').disabled).toBe(true)
+  })
+
+  it('keeps the persisted guard when either reconciliation request fails', async () => {
+    const user = userEvent.setup()
+    await markTeaUnresolved(user)
+    inventoryApi.getProductMovements.mockRejectedValueOnce(new ApiError(503, 'History unavailable.'))
+    await user.click(screen.getByRole('button', { name: 'Refresh balance and movement history' }))
+    expect(await screen.findByText(/remains locked/i)).not.toBeNull()
+    expect(JSON.parse(localStorage.getItem('stockwise.inventory.operations.v1')).operations).toMatchObject([
+      { productId: '5', status: 'uncertain' },
+    ])
+    expect(screen.getByRole('button', { name: 'Confirm receive' }).disabled).toBe(true)
+  })
+
+  it('fails closed on malformed persisted data before exposing stock controls', async () => {
+    sessionStorage.setItem('stockwise.inventory.unresolved-products.v1', '{bad json')
+    authApi.me.mockResolvedValue(identity('owner'))
+    renderApp('/app/inventory/products/5')
+    expect(await screen.findByRole('heading', { name: 'Tea' })).not.toBeNull()
+    expect(await screen.findByText(/could not be safely restored/i)).not.toBeNull()
+    expect(screen.getByLabelText('Stock operation').disabled).toBe(true)
+  })
+
+  it('fails closed when session storage cannot be read', async () => {
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('storage denied') })
+    authApi.me.mockResolvedValue(identity('owner'))
+    renderApp('/app/inventory/products/5')
+    expect(await screen.findByRole('heading', { name: 'Tea' })).not.toBeNull()
+    expect(await screen.findByText(/could not be safely restored/i)).not.toBeNull()
+    expect(screen.getByLabelText('Stock operation').disabled).toBe(true)
+  })
+
+  it('fails closed without sending a POST when Web Locks are unavailable', async () => {
+    delete navigator.locks
+    authApi.me.mockResolvedValue(identity('owner'))
+    renderApp('/app/inventory/products/5')
+    await screen.findByRole('heading', { name: 'Tea' })
+    expect(await screen.findByText(/coordination is unavailable/i)).not.toBeNull()
+    expect(screen.getByRole('button', { name: 'Review operation' }).disabled).toBe(true)
+    expect(inventoryApi.receiveStock).not.toHaveBeenCalled()
+  })
+
+  it('fails closed if cross-tab storage-event monitoring cannot be installed', async () => {
+    const addEventListener = window.addEventListener.bind(window)
+    vi.spyOn(window, 'addEventListener').mockImplementation((type, ...args) => {
+      if (type === 'storage') throw new Error('storage events unavailable')
+      return addEventListener(type, ...args)
+    })
+    authApi.me.mockResolvedValue(identity('owner'))
+    renderApp('/app/inventory/products/5')
+    await screen.findByRole('heading', { name: 'Tea' })
+    expect(await screen.findByText(/coordination is unavailable/i)).not.toBeNull()
+    expect(screen.getByRole('button', { name: 'Review operation' }).disabled).toBe(true)
+    expect(inventoryApi.receiveStock).not.toHaveBeenCalled()
+  })
+
+  it('records a new persisted marker after a later uncertain operation for the same product', async () => {
+    const user = userEvent.setup()
+    inventoryApi.getBalance.mockResolvedValue({
+      product_id: 5, sku: 'SKU-5', name: 'Tea', unit: 'kg', quantity_on_hand: '0.000',
+    })
+    await markTeaUnresolved(user)
+    await user.click(screen.getByRole('button', { name: 'Refresh balance and movement history' }))
+    expect(await screen.findByText(/Balance and movement history were refreshed/)).not.toBeNull()
+    inventoryApi.receiveStock.mockRejectedValueOnce(new ApiError(null, 'Second uncertain result.', 'uncertain'))
+    await user.click(screen.getByRole('button', { name: 'Back to edit' }))
+    await user.clear(screen.getByLabelText('Quantity'))
+    await user.type(screen.getByLabelText('Quantity'), '2.000')
+    await user.click(screen.getByRole('button', { name: 'Review operation' }))
+    await user.click(screen.getByRole('button', { name: 'Confirm receive' }))
+    expect(await screen.findByText(/may already have been processed/)).not.toBeNull()
+    expect(JSON.parse(localStorage.getItem('stockwise.inventory.operations.v1')).operations).toMatchObject([
+      { productId: '5', status: 'uncertain' },
+    ])
+    expect(inventoryApi.receiveStock).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps unresolved state per product so other products stay usable', async () => {
+    const user = userEvent.setup()
+    useTwoProductCatalogue()
+    await markTeaUnresolved(user)
+
+    await user.click(screen.getByRole('link', { name: /Back to catalogue/ }))
+    await user.click(await screen.findByRole('link', { name: 'Flour' }))
+    expect(await screen.findByRole('heading', { name: 'Flour' })).not.toBeNull()
+    expect(screen.getByLabelText('Stock operation').disabled).toBe(false)
+
+    await user.click(screen.getByRole('link', { name: /Back to catalogue/ }))
+    await user.click(await screen.findByRole('link', { name: 'Tea' }))
+    expect(await screen.findByRole('heading', { name: 'Tea' })).not.toBeNull()
+    expect(screen.getByLabelText('Stock operation').disabled).toBe(true)
+    expect(inventoryApi.receiveStock).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not clear unresolved state after a balance-only refresh', async () => {
+    const user = userEvent.setup()
+    await markTeaUnresolved(user)
+
+    await user.click(screen.getByRole('button', { name: 'Refresh balance' }))
+    await waitFor(() => expect(inventoryApi.getBalance).toHaveBeenCalledTimes(2))
+    expect(screen.getByRole('button', { name: 'Confirm receive' }).disabled).toBe(true)
+    expect(screen.getByRole('button', { name: 'Refresh balance and movement history' })).not.toBeNull()
+    expect(inventoryApi.receiveStock).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not clear unresolved state after movement history alone refreshes on return', async () => {
+    const user = userEvent.setup()
+    useTwoProductCatalogue()
+    await markTeaUnresolved(user)
+    await user.click(screen.getByRole('link', { name: /Back to catalogue/ }))
+    inventoryApi.getProductMovements.mockRejectedValueOnce(new ApiError(503, 'History unavailable.'))
+    await user.click(await screen.findByRole('link', { name: 'Tea' }))
+    expect(await screen.findByRole('heading', { name: 'Tea' })).not.toBeNull()
+    expect(await screen.findByRole('button', { name: 'Try again' })).not.toBeNull()
+    expect(screen.getByLabelText('Stock operation').disabled).toBe(true)
+
+    await user.click(screen.getByRole('button', { name: 'Try again' }))
+    expect(await screen.findByRole('heading', { name: 'No movements recorded' })).not.toBeNull()
+    expect(screen.getByLabelText('Stock operation').disabled).toBe(true)
+    expect(inventoryApi.receiveStock).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['balance', 'movement history'])('keeps a product unresolved when reconciliation %s refresh fails', async (failedRequest) => {
+    const user = userEvent.setup()
+    await markTeaUnresolved(user)
+    if (failedRequest === 'balance') {
+      inventoryApi.getBalance.mockRejectedValueOnce(new ApiError(503, 'Balance unavailable.'))
+    } else {
+      inventoryApi.getProductMovements.mockRejectedValueOnce(new ApiError(503, 'History unavailable.'))
+    }
+
+    await user.click(screen.getByRole('button', { name: 'Refresh balance and movement history' }))
+    expect(await screen.findByText(/could not both be refreshed.*remains locked/i)).not.toBeNull()
+    expect(screen.getByRole('button', { name: 'Confirm receive' }).disabled).toBe(true)
+    expect(screen.getByRole('button', { name: 'Refresh balance and movement history' }).disabled).toBe(false)
+    expect(inventoryApi.receiveStock).toHaveBeenCalledTimes(1)
+  })
+
+  it('clears unresolved state only after both reconciliation reads succeed and applies their data', async () => {
+    const user = userEvent.setup()
+    await markTeaUnresolved(user)
+    inventoryApi.getBalance.mockResolvedValueOnce({
+      product_id: 5, sku: 'SKU-5', name: 'Tea', unit: 'kg', quantity_on_hand: '9.125',
+    })
+    inventoryApi.getProductMovements.mockResolvedValueOnce({
+      items: [{
+        id: 30, product_id: 5, movement_type: 'RECEIVE', quantity: '1.125',
+        quantity_before: '8.000', quantity_after: '9.125', reason: 'Verified',
+        reference: 'REF-30', created_at: '2026-12-08T12:00:00',
+      }],
+      total: 1, page: 1, page_size: 20, total_pages: 1,
+      has_next: false, has_previous: false,
+    })
+
+    await user.click(screen.getByRole('button', { name: 'Refresh balance and movement history' }))
+    expect(await screen.findByText('Verified')).not.toBeNull()
+    expect(screen.getAllByText('9.125 kg').length).toBeGreaterThan(0)
+    expect(screen.getByRole('button', { name: 'Confirm receive' }).disabled).toBe(false)
+    expect(inventoryApi.receiveStock).toHaveBeenCalledTimes(1)
+  })
+
+  it('prevents overlapping reconciliation and keeps the guard until both reads finish', async () => {
+    const user = userEvent.setup()
+    useTwoProductCatalogue()
+    await markTeaUnresolved(user)
+    let resolveBalance
+    let resolveMovements
+    inventoryApi.getBalance.mockReturnValueOnce(new Promise((resolve) => { resolveBalance = resolve }))
+    inventoryApi.getProductMovements.mockReturnValueOnce(new Promise((resolve) => { resolveMovements = resolve }))
+
+    await user.click(screen.getByRole('button', { name: 'Refresh balance and movement history' }))
+    const refreshButton = await screen.findByRole('button', { name: 'Refreshing balance and history…' })
+    expect(refreshButton.disabled).toBe(true)
+    expect(inventoryApi.getBalance).toHaveBeenCalledTimes(2)
+    expect(inventoryApi.getProductMovements).toHaveBeenCalledTimes(2)
+    expect(screen.getByRole('button', { name: 'Confirm receive' }).disabled).toBe(true)
+
+    await user.click(screen.getByRole('link', { name: /Back to catalogue/ }))
+    await user.click(await screen.findByRole('link', { name: 'Tea' }))
+    expect(await screen.findByRole('heading', { name: 'Tea' })).not.toBeNull()
+    expect(screen.getByLabelText('Stock operation').disabled).toBe(true)
+    expect(screen.getByRole('button', { name: 'Refreshing balance and history…' }).disabled).toBe(true)
+    expect(inventoryApi.getBalance).toHaveBeenCalledTimes(5)
+    expect(inventoryApi.getProductMovements).toHaveBeenCalledTimes(3)
+
+    resolveBalance({
+      product_id: 5, sku: 'SKU-5', name: 'Tea', unit: 'kg', quantity_on_hand: '2.000',
+    })
+    await Promise.resolve()
+    expect(screen.getByLabelText('Stock operation').disabled).toBe(true)
+    resolveMovements({
+      items: [], total: 0, page: 1, page_size: 20, total_pages: 0,
+      has_next: false, has_previous: false,
+    })
+    expect(await screen.findByRole('heading', { name: 'No movements recorded' })).not.toBeNull()
+    expect(screen.getByLabelText('Stock operation').disabled).toBe(false)
+  })
+
+  it('keeps reconciliation locked until both requests settle after one has failed', async () => {
+    const user = userEvent.setup()
+    await markTeaUnresolved(user)
+    let resolveMovements
+    inventoryApi.getBalance.mockRejectedValueOnce(new ApiError(503, 'Balance unavailable.'))
+    inventoryApi.getProductMovements.mockReturnValueOnce(new Promise((resolve) => { resolveMovements = resolve }))
+
+    await user.click(screen.getByRole('button', { name: 'Refresh balance and movement history' }))
+    const refreshButton = await screen.findByRole('button', { name: 'Refreshing balance and history…' })
+    expect(refreshButton.disabled).toBe(true)
+    expect(screen.getByRole('button', { name: 'Confirm receive' }).disabled).toBe(true)
+    expect(inventoryApi.getBalance).toHaveBeenCalledTimes(2)
+    expect(inventoryApi.getProductMovements).toHaveBeenCalledTimes(2)
+
+    resolveMovements({
+      items: [], total: 0, page: 1, page_size: 20, total_pages: 0,
+      has_next: false, has_previous: false,
+    })
+    expect(await screen.findByText(/could not both be refreshed.*remains locked/i)).not.toBeNull()
+    expect(screen.getByRole('button', { name: 'Refresh balance and movement history' }).disabled).toBe(false)
+    expect(screen.getByRole('button', { name: 'Confirm receive' }).disabled).toBe(true)
+  })
+
+  it('handles an expired session during stock confirmation', async () => {
+    const user = userEvent.setup()
+    sessionStorage.clear()
+    authApi.me.mockResolvedValue(identity('owner'))
+    inventoryApi.receiveStock.mockRejectedValueOnce(new ApiError(401, 'Authentication is required.'))
+    renderApp('/app/inventory/products/5')
+    await screen.findByRole('heading', { name: 'Tea' })
+    await user.type(screen.getByLabelText('Quantity'), '1.000')
+    await user.click(screen.getByRole('button', { name: 'Review operation' }))
+    await user.click(screen.getByRole('button', { name: 'Confirm receive' }))
+    expect(await screen.findByText(/Your session expired/)).not.toBeNull()
+    window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT))
+    expect(await screen.findByRole('heading', { name: 'Welcome back' })).not.toBeNull()
+    expect(inventoryApi.getBalance).toHaveBeenCalledTimes(1)
+  })
+
+  it('paginates movement history using backend page metadata', async () => {
+    const user = userEvent.setup()
+    authApi.me.mockResolvedValue(identity('staff'))
+    inventoryApi.getProductMovements
+      .mockResolvedValueOnce({
+        items: [{
+          id: 2, product_id: 5, movement_type: 'RECEIVE', quantity: '1.000',
+          quantity_before: '0.000', quantity_after: '1.000', reason: null,
+          reference: null, created_at: '2026-12-08T10:00:00',
+        }],
+        total: 21, page: 1, page_size: 20, total_pages: 2, has_next: true, has_previous: false,
+      })
+      .mockResolvedValue({
+        items: [{
+          id: 1, product_id: 5, movement_type: 'ISSUE', quantity: '0.250',
+          quantity_before: '1.000', quantity_after: '0.750', reason: 'Sale',
+          reference: null, created_at: '2026-12-08T09:00:00',
+        }],
+        total: 21, page: 2, page_size: 20, total_pages: 2, has_next: false, has_previous: true,
+      })
+    renderApp('/app/inventory/products/5')
+
+    await screen.findByText('Page 1 of 2')
+    await user.click(screen.getByRole('button', { name: 'Next' }))
+    expect(await screen.findByText('Page 2 of 2')).not.toBeNull()
+    expect(screen.getByText('Sale')).not.toBeNull()
+    expect(inventoryApi.getProductMovements).toHaveBeenLastCalledWith('5', {
+      page: 2, page_size: 20, signal: expect.any(AbortSignal),
+    })
+  })
+
+  it('handles missing products and an empty movement history', async () => {
+    authApi.me.mockResolvedValue(identity('owner'))
+    inventoryApi.getProduct.mockRejectedValue(new ApiError(404, 'Product not found.'))
+    renderApp('/app/inventory/products/999')
+
+    expect(await screen.findByRole('heading', { name: 'Product unavailable' })).not.toBeNull()
+    expect(screen.getByRole('alert').textContent).toContain('This product could not be found.')
+  })
+
+  it('shows inactive product status and an empty movement history', async () => {
+    authApi.me.mockResolvedValue(identity('owner'))
+    inventoryApi.getProduct.mockResolvedValue({
+      id: 5, sku: 'SKU-5', name: 'Archived tea', description: null, category: null,
+      unit: 'kg', cost_price: '1.00', selling_price: '2.00', reorder_level: 0,
+      safety_stock: 0, lead_time_days: 0, is_active: false,
+    })
+    inventoryApi.getProductMovements.mockResolvedValue({
+      items: [], total: 0, page: 1, page_size: 20, total_pages: 0,
+      has_next: false, has_previous: false,
+    })
+    renderApp('/app/inventory/products/5')
+
+    expect(await screen.findByRole('heading', { name: 'Archived tea' })).not.toBeNull()
+    expect(screen.getByText('Inactive')).not.toBeNull()
+    expect(await screen.findByRole('heading', { name: 'No movements recorded' })).not.toBeNull()
+  })
+
+  it('shows movement API errors with a retry action', async () => {
+    const user = userEvent.setup()
+    authApi.me.mockResolvedValue(identity('staff'))
+    inventoryApi.getProductMovements.mockRejectedValueOnce(new ApiError(503, 'Server error.'))
+    renderApp('/app/inventory/products/5')
+
+    expect(await screen.findByText('Movement history is temporarily unavailable. Please try again.')).not.toBeNull()
+    await user.click(screen.getByRole('button', { name: 'Try again' }))
+    expect(await screen.findByRole('heading', { name: 'No movements recorded' })).not.toBeNull()
+  })
+
+  it('shows product and movement API errors and handles session expiry', async () => {
+    authApi.me.mockResolvedValue(identity('staff'))
+    inventoryApi.getProduct.mockRejectedValue(new ApiError(503, 'Server error.'))
+    renderApp('/app/inventory/products/5')
+    expect(await screen.findByText('StockWise is temporarily unavailable. Please try again.')).not.toBeNull()
+
+    window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT))
+    expect(await screen.findByText('Your session has expired. Please sign in again.')).not.toBeNull()
+    expect(await screen.findByRole('heading', { name: 'Welcome back' })).not.toBeNull()
+  })
+
   it('signs in an owner and does not persist credentials or session tokens', async () => {
     const user = userEvent.setup()
     const storageWrite = vi.spyOn(Storage.prototype, 'setItem')

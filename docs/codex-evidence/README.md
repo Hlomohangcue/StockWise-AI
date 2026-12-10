@@ -2,9 +2,9 @@
 
 **Initial evidence capture/review date:** 2026-11-30
 
-**Latest update/reconciliation date:** 2026-12-07
+**Latest update/reconciliation date:** 2026-12-10
 
-The November 30 date is the original evidence-pack capture/review date, not the date of every underlying project artifact. This pack also records later evidence updates and repository milestones through December 7, 2026.
+The November 30 date is the original evidence-pack capture/review date, not the date of every underlying project artifact. This pack also records later evidence updates through December 10, 2026.
 
 This directory is the project's evidence index for the eight Build with Codex Challenge stages: Understand, Plan, Build, Test, Review, Document, Ship, and Automate. It records what can be supported by repository files, Git history, and explicitly identified conversation evidence. It is not a substitute for original prompts, test logs, or release records.
 
@@ -25,7 +25,11 @@ This directory is the project's evidence index for the eight Build with Codex Ch
 2. [Plan](02-plan/requirements-and-implementation-plan.md)
 3. [Build](03-build/implementation-log.md)
 4. [Test](04-test/test-results.md)
-5. [Review](05-review/code-review-findings.md) and [2026-11-30 follow-up](05-review/inventory-and-documentation-follow-up-2026-11-30.md)
+5. [Review](05-review/code-review-findings.md), [2026-11-30 follow-up](05-review/inventory-and-documentation-follow-up-2026-11-30.md), [2026-12-08 Phase 1 follow-up](05-review/inventory-frontend-phase-1-review-2026-12-08.md), [2026-12-08 Phase 2 follow-up](05-review/inventory-frontend-phase-2-review-2026-12-08.md), [2026-12-08 Phase 3 follow-up](05-review/product-admin-frontend-phase-3-review-2026-12-08.md), [2026-12-08 Phase 4 follow-up](05-review/stock-operations-frontend-phase-4-review-2026-12-08.md), [2026-12-08 Phase 5 reliability follow-up](05-review/inventory-reliability-hardening-phase-5-review-2026-12-08.md), [2026-12-08 Phase 6 navigation-persistence follow-up](05-review/uncertain-stock-operation-phase-6-review-2026-12-08.md), [2026-12-08 Phase 7 session-persistence follow-up](05-review/uncertain-stock-operation-phase-7-review-2026-12-08.md), and [2026-12-08 Phase 8 field-validation accessibility follow-up](05-review/field-validation-accessibility-phase-8-review-2026-12-08.md)
+
+## 2026-12-08 Phase 9 review
+
+[Root README documentation alignment review](05-review/root-readme-documentation-alignment-phase-9-review-2026-12-08.md)
 6. [Document](06-document/documentation-log.md)
 7. [Ship](07-ship/release-evidence.md)
 8. [Automate](08-automate/automation-and-ci-evidence.md)

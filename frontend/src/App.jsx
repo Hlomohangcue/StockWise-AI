@@ -1,10 +1,14 @@
-import { Navigate, Route, Routes, useLocation, Outlet } from 'react-router-dom'
+import { Navigate, Route, Routes, useLocation, Outlet, useParams } from 'react-router-dom'
 import './App.css'
 import AppShell from './components/AppShell.jsx'
 import { AuthErrorState, LoadingState } from './components/ProtectedRoute.jsx'
 import { useAuth } from './auth/useAuth.js'
 import LoginPage from './pages/LoginPage.jsx'
 import PasswordChangePage from './pages/PasswordChangePage.jsx'
+import InventoryPage from './pages/InventoryPage.jsx'
+import ProductDetailsPage from './pages/ProductDetailsPage.jsx'
+import ProductFormPage from './pages/ProductFormPage.jsx'
+import { UncertainStockOperationProvider } from './components/UncertainStockOperationProvider.jsx'
 
 function ProtectedRoute() {
   const auth = useAuth()
@@ -54,7 +58,7 @@ function HomePage() {
     <section className="workspace-card">
       <p className="eyebrow">Signed in as {user.role}</p>
       <h2>Welcome to StockWise</h2>
-      <p>Your account is ready. Inventory and sales tools are not part of this milestone.</p>
+      <p>Your account is ready. Browse products and current stock from Inventory.</p>
     </section>
   )
 }
@@ -63,35 +67,51 @@ function NotFound() {
   return <Navigate to="/" replace />
 }
 
+function ProductDetailsRoute() {
+  const { productId } = useParams()
+  return <ProductDetailsPage key={productId} productId={productId} />
+}
+
+function ProductFormRoute() {
+  const { productId } = useParams()
+  return <ProductFormPage key={productId} productId={productId} />
+}
+
 function App() {
   return (
-    <Routes>
-      <Route path="/" element={<Navigate to="/app" replace />} />
-      <Route path="/login" element={<LoginPage />} />
-      <Route path="/password-change" element={<PasswordChangePage />} />
-      <Route element={<ProtectedRoute />}>
-        <Route path="/app" element={<AppShell />}>
-          <Route index element={<HomePage />} />
-          <Route
-            path="owner"
-            element={
-              <RequireRole role="owner">
-                <WorkspacePage role="owner" />
-              </RequireRole>
-            }
-          />
-          <Route
-            path="staff"
-            element={
-              <RequireRole role="staff">
-                <WorkspacePage role="staff" />
-              </RequireRole>
-            }
-          />
+    <UncertainStockOperationProvider>
+      <Routes>
+        <Route path="/" element={<Navigate to="/app" replace />} />
+        <Route path="/login" element={<LoginPage />} />
+        <Route path="/password-change" element={<PasswordChangePage />} />
+        <Route element={<ProtectedRoute />}>
+          <Route path="/app" element={<AppShell />}>
+            <Route index element={<HomePage />} />
+            <Route path="inventory" element={<InventoryPage />} />
+            <Route path="inventory/products/new" element={<RequireRole role="owner"><ProductFormPage /></RequireRole>} />
+            <Route path="inventory/products/:productId" element={<ProductDetailsRoute />} />
+            <Route path="inventory/products/:productId/edit" element={<RequireRole role="owner"><ProductFormRoute /></RequireRole>} />
+            <Route
+              path="owner"
+              element={
+                <RequireRole role="owner">
+                  <WorkspacePage role="owner" />
+                </RequireRole>
+              }
+            />
+            <Route
+              path="staff"
+              element={
+                <RequireRole role="staff">
+                  <WorkspacePage role="staff" />
+                </RequireRole>
+              }
+            />
+          </Route>
         </Route>
-      </Route>
-      <Route path="*" element={<NotFound />} />
-    </Routes>
+        <Route path="*" element={<NotFound />} />
+      </Routes>
+    </UncertainStockOperationProvider>
   )
 }
 

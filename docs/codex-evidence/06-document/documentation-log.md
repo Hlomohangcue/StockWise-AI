@@ -50,3 +50,43 @@ The evidence includes `frontend/.tsupgrader/runtime-validation/standalone-result
 ### Owner temporary-password correction (2026-12-07)
 
 Follow-up review found no backend/database invariant preventing an owner row from carrying `must_change_password=true`, although the existing password-change endpoint is staff-only. The frontend now requires role confirmation before showing the staff form, blocks an owner in that state without calling the endpoint, and requires reauthentication when `/auth/me` returns the role-less temporary-password 403. The updated test/build/lint/runtime results are recorded as T-010; no backend or database files changed.
+
+## 2026-12-08 follow-up: Frontend MVP Milestone 2, Phase 1
+
+Updated the frontend README with the implemented catalogue behavior and current route/API limitations. Updated the Understand and Plan reports to record the inspected product/balance contract and approved phase boundary. Build and Test records contain the actual frontend changes and observed T-011 test/lint/build outcomes; a dated read-only review follow-up and evidence-register entries link these records. No ship/release status was changed. The documentation and implementation remain uncommitted; no dependency installation, backend change, migration, or application database operation occurred.
+
+## 2026-12-08 follow-up: Frontend MVP Milestone 2, Phase 2
+
+Updated `frontend/README.md` to include product detail and read-only movement history. Added separate Phase 2 entries to the Understand, Plan, Build, Test, Review, Document, and evidence-register records; Phase 1 evidence was retained. The test results and runner-loader limitation are recorded from actual output. No Ship status was changed, and no backend/database/dependency or Git staging operation occurred.
+
+## 2026-12-08 follow-up: Frontend MVP Milestone 2, Phase 3
+
+Updated `frontend/README.md` to document owner-only create/edit/deactivate/reactivate controls and the read-only staff role. Appended Phase 3 contract and scope to Understand and Plan; appended implementation and actual 54-test, lint, and build outcomes to Build/Test; created a dated Phase 3 review; and added register entries B-012, R-005, T-013a–c, and D-013. Historical Phase 1/2 entries were retained. No release status was changed.
+
+## 2026-12-08 follow-up: Frontend MVP Milestone 2, Phase 4
+
+Updated `frontend/README.md` with owner-only receipt, issue, and target-balance adjustment behavior, review/confirmation, decimal precision, successful refresh, and API limitations. Appended the verified operation contracts and Phase 4 scope to Understand and Plan, recorded implementation and observed checks in Build/Test, added the dated Phase 4 review, and registered B-013/R-006/T-014/D-014. Historical Phase 1–3 entries were retained. No release status was changed.
+
+## 2026-12-08 follow-up: Frontend MVP Milestone 2, Phase 5
+
+Updated `frontend/README.md` to explain uncertain stock-operation outcomes and the required balance/movement inspection before resubmission. Appended Phase 5 implementation scope and verification to Understand, Plan, Build, Test, and this log; added a dated reliability review and B-014/R-007/T-015/D-015 register records. Historical Phase 1–4 evidence remains intact. No root README, backend, database, or release record was changed.
+
+## 2026-12-08 follow-up: Frontend MVP Milestone 2, Phase 6
+
+Updated `frontend/README.md` with the per-product guard's app-session route persistence, paired reconciliation requirement, and in-memory full-reload limitation. Appended Phase 6 implementation and verification records to Understand, Plan, Build, Test, and this log. Added a dated Phase 6 review and B-015/R-008/T-016/D-016 evidence-register entries. Historical Phase 1–5 evidence remains intact. The root README, backend, database, and release records were not changed.
+
+## 2026-12-08 follow-up: Frontend MVP Milestone 2, Phase 7
+
+Updated `frontend/README.md` with tab-session persistence, the ID-only storage contract, fail-closed handling for malformed/unavailable storage, and the in-memory limitation after failed writes. Appended Phase 7 architecture, plan, implementation, and actual verification records; added a dated review and B-016/R-009/T-017/D-017 register entries. Historical Phase 1–6 evidence remains intact. The root README, backend, database, and release status were not changed.
+
+## 2026-12-08 follow-up: Frontend MVP Milestone 2, Phase 8
+
+Updated `frontend/README.md` with product/stock field feedback, backend 422 mapping, first-invalid focus, and preserved stock-operation review/guard behavior. Appended Phase 8 understand, plan, build, test, and documentation records; added a dated review and B-017/R-010/T-018/D-018 evidence entries. Historical Phase 1–7 evidence remains intact. The root README, backend, database, and release status were not changed.
+
+## 2026-12-08 follow-up: Phase 9 root README alignment
+
+Replaced obsolete root README claims that the frontend was a starter with a fact-checked summary of the authenticated frontend through Inventory Management Phase 8, current backend capabilities and boundaries, stack, LSL/decimal conventions, local development and test commands, security boundaries, and not-yet-implemented features. The setup instructions were checked against the root pytest configuration, backend requirements/configuration and documented migration/bootstrap procedures, frontend package scripts/lockfile, and Vite proxy config. Added a dated review and D-019/R-011/T-019 evidence entries. No application source, backend, database, migration, dependency, frontend README, or unrelated documentation was changed. No application tests were run for this documentation-only task.
+
+## 2026-12-08 follow-up: Phase 10 cross-tab safety
+
+Updated `frontend/README.md` to describe Web Locks-backed cross-tab stock-operation reservations, `localStorage` marker contents, storage-event updates, legacy session guard migration, required secure context, fail-closed behavior, and explicit recovery for a marker left after tab crash/closure. Added Phase 10 understand/plan/build/test records, a dated review, and B-018/R-012/T-020/D-020 evidence-register entries without replacing Phase 1–9 records. No root README, `docs/ARCHITECTURE.md`, or `docs/TESTING_STRATEGY.md` change; no release status change.

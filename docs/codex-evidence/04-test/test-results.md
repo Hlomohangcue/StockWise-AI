@@ -93,3 +93,136 @@ The frontend authentication tests use Vitest with jsdom and mocked API responses
 No browser-recorded E2E flow was run; the selected runtime check was the HTTP probe, while behavior is exercised by isolated jsdom tests. After the owner-state correction, `git diff --check -- frontend docs/codex-evidence` passed. Repository-wide `git diff --check` exited 2 on pre-existing trailing whitespace in modified `CLAUDE.md` line 50; that unrelated content was not changed by this milestone. No backend tests, migrations, or application databases were accessed for the frontend work.
 
 The T-010 regression tests verify that an owner login with `must_change_password=true` receives no password form and makes no staff password-change request; a staff temporary-password login still reaches the form; and a role-less `/auth/me` temporary-password 403 requires reauthentication before the role-specific flow is shown.
+
+## 2026-12-08 Frontend MVP Milestone 2, Phase 1 verification
+
+Vitest/jsdom tests mock authentication and inventory API responses. They cover exact product/detail/balance request paths and query parameters, owner and staff catalogue access, pagination and activity filtering, visible-page-only balance requests with a maximum of four concurrent requests, decimal display without quantity arithmetic, loading/empty/error/session-expiry states, and the absence of unsupported search and mutation controls. No backend server or application database was used.
+
+| Run ID | Date | Command/environment | Result | Captured log/source | Status |
+|---|---|---|---|---|---|
+| T-011a | 2026-12-08 | `frontend`: `vitest run --configLoader runner` via `node_modules/.bin/vitest.cmd` | Exit 0; 34 passed across 3 test files | Vitest output observed during this implementation; source tests in `App.test.jsx` and `api/inventory.test.js` | VERIFIED |
+| T-011b | 2026-12-08 | `frontend`: `npm.cmd run lint` | Exit 0; no diagnostics | Oxlint output observed during this implementation | VERIFIED |
+| T-011c | 2026-12-08 | `frontend`: `node_modules/.bin/vite.cmd build --configLoader runner` | Exit 0; Vite production build completed (53 modules transformed) | Build output observed during this implementation | VERIFIED |
+
+The default Vitest/Vite config-bundling invocation failed in this restricted execution environment because esbuild could not read the `../../..` directory while loading `vite.config.js`. The same test and build commands passed using Vite's `--configLoader runner` option. A first test attempt had one failed assertion because it selected the authentication session-loading status rather than the catalogue loading status; the selector was corrected and the final run is T-011a. No dependency installation, backend tests, migrations, or application database operations occurred.
+
+## 2026-12-08 Frontend MVP Milestone 2, Phase 2 verification
+
+Vitest/jsdom tests mock authentication and product/inventory responses. They cover the details API integration and link from the catalogue for owner and staff, balance and product-field rendering, exact decimal preservation, RECEIVE/ISSUE/ADJUSTMENT history rendering in backend order, backend pagination, missing products, inactive products, empty history, API errors/retry, session expiry, and no mutation controls. No backend server or application database was used.
+
+| Run ID | Date | Command/environment | Result | Captured log/source | Status |
+|---|---|---|---|---|---|
+| T-012a | 2026-12-08 | `frontend`: `vitest run --configLoader runner` via `node_modules/.bin/vitest.cmd` | Exit 0; 44 passed across 3 test files | Vitest output observed during this implementation; source tests in `App.test.jsx` and `api/inventory.test.js` | VERIFIED |
+| T-012b | 2026-12-08 | `frontend`: `npm.cmd run lint` | Exit 0; no diagnostics | Oxlint output observed during this implementation | VERIFIED |
+| T-012c | 2026-12-08 | `frontend`: `node_modules/.bin/vite.cmd build --configLoader runner` | Exit 0; Vite production build completed (54 modules transformed) | Build output observed during this implementation | VERIFIED |
+
+The first full test attempt exposed a missing movement-page-size export in the shared test mock (36 passed, 7 failed). After that correction, one assertion expected the product-level server message for a movement-history error; it was corrected to the movement-specific message and a focused rerun passed (1 passed, 42 skipped). The final full run is T-012a. The Vite/Vitest runner-loader workaround remains necessary in this restricted environment because the default esbuild config loader cannot read `../../..`. No dependencies were installed; no backend tests, migrations, or application databases were accessed.
+
+## 2026-12-08 Frontend MVP Milestone 2, Phase 3 verification
+
+Vitest/jsdom coverage mocks the API and identity. The final run covers product API methods and request bodies, owner/staff access, create validation, PATCH-only intended changes and nullable clears, SKU/unit 409 feedback, confirmed soft deactivation, reactivation, missing product handling, 422 details, session expiry, and read-only staff controls. A first run found two assertions expecting numeric route IDs and a read-only assertion that did not account for owner controls; expectations were corrected and the final run below passed.
+
+| Run ID | Date | Command/environment | Result | Captured log/source | Status |
+|---|---|---|---|---|---|
+| T-013a | 2026-12-08 | `frontend`: `node_modules/.bin/vitest.cmd run --configLoader runner` | Exit 0; 54 passed across 3 test files | Vitest output observed during this implementation; source in `App.test.jsx`, `api/inventory.test.js`, and `api/client.test.js` | VERIFIED |
+| T-013b | 2026-12-08 | `frontend`: `npm.cmd run lint` | Exit 0; no Oxlint diagnostics | Oxlint output observed during this implementation | VERIFIED |
+| T-013c | 2026-12-08 | `frontend`: `node_modules/.bin/vite.cmd build --configLoader runner` | Exit 0; Vite production build completed (55 modules transformed) | Build output observed during this implementation | VERIFIED |
+
+The runner-loader workaround remains necessary in this restricted environment. Tests used mocked API responses only. No backend tests, migrations, application database access, or dependency installation occurred.
+
+## 2026-12-08 Frontend MVP Milestone 2, Phase 4 verification
+
+Vitest/jsdom tests mock API responses and auth. Coverage includes operation paths/body/credential settings, decimal-string response preservation, owner-only visibility and staff read-only access, positive receive and issue success, local overprecision validation, issue 409, adjustment target movement, required reason, zero-target no-change response, review/confirmation, pending duplicate-submit protection, API 422/network/401 messages, and balance/history refresh. Existing Phase 1–3 tests also ran in the same full suite.
+
+| Run ID | Date | Command/environment | Result | Captured log/source | Status |
+|---|---|---|---|---|---|
+| T-014a | 2026-12-08 | `frontend`: `node_modules/.bin/vitest.cmd run --configLoader runner` (corrected full rerun) | Exit 0; 63 passed across 3 test files | Vitest output observed during this implementation; `App.test.jsx`, `api/inventory.test.js`, and `api/client.test.js` | VERIFIED |
+| T-014b | 2026-12-08 | `frontend`: `npm.cmd run lint` | Exit 0; no Oxlint diagnostics | Oxlint output observed during this implementation | VERIFIED |
+| T-014c | 2026-12-08 | `frontend`: `node_modules/.bin/vite.cmd build --configLoader runner` | Exit 0; Vite production build completed (56 modules transformed) | Build output observed during this implementation | VERIFIED |
+
+The first Phase 4 full test run had 60 passed and one failed existing Phase 2 assertion: the balance is now rendered both in product details and the owner operation context. The assertion was changed to accept both intended displays. The corrected full rerun passed 63 tests. The config-loader workaround remains necessary in the restricted environment. No live backend/browser E2E, backend tests, migrations, database access, or dependency installation were performed.
+
+Final repository-wide `git diff --check` reported the already-existing trailing space on `CLAUDE.md:50` (the file was pre-modified at preflight and was not changed during Phase 4). No Phase 4 source/docs whitespace issue was emitted before that unrelated finding; the unrelated file was preserved.
+
+## 2026-12-08 Frontend MVP Milestone 2, Phase 5 verification
+
+The focused Vitest coverage verifies request-generation ordering, component cleanup, and API uncertainty classification using mocked requests. It also checks 409 remains an HTTP conflict, GET/product requests remain non-uncertain, the owner is instructed to inspect refreshed state, and no stock request is automatically retried. No backend server or application database was used.
+
+| Run ID | Date | Command/environment | Result | Captured log/source | Status |
+|---|---|---|---|---|---|
+| T-015a | 2026-12-08 | `frontend`: `node_modules/.bin/vitest.cmd run --configLoader runner src/App.test.jsx src/api/client.test.js src/api/inventory.test.js` | First focused attempt: 69 passed, 1 failed because the panel had not destructured the reconciliation callback. After wiring correction: exit 0; 70 passed across 3 files. | Vitest output observed during this implementation; focused source tests | VERIFIED |
+| T-015b | 2026-12-08 | `frontend`: `node_modules/.bin/vitest.cmd run --configLoader runner` | Exit 0; 72 passed across 3 files. | Full Vitest output observed during this implementation; all frontend test files | VERIFIED |
+| T-015c | 2026-12-08 | `frontend`: `npm.cmd run lint` | Exit 0; no Oxlint diagnostics. | Command output observed during this implementation | VERIFIED |
+| T-015d | 2026-12-08 | `frontend`: `node_modules/.bin/vite.cmd build --configLoader runner` | Exit 0; Vite production build completed (56 modules transformed). | Build output observed during this implementation | VERIFIED |
+| T-015e | 2026-12-08 | repository: `git diff --check -- frontend docs/codex-evidence` | Exit 0; no whitespace errors. Git emitted only LF-to-CRLF working-copy warnings for modified Markdown. | Command output observed during this implementation | VERIFIED |
+
+All test APIs were mocked. No backend tests, live backend/browser E2E, database access, migrations, or dependency installation occurred. The tests cannot prove the backend did not commit an operation before a disconnect; the backend has no idempotency key, so users must inspect refreshed state before another submission.
+
+## 2026-12-08 Frontend MVP Milestone 2, Phase 6 verification
+
+New mocked App/jsdom coverage checks the route-persistent product guard, repeated navigation, per-product isolation, balance-only and movement-only reads, failure of either reconciliation request, paired success and displayed snapshot, pending reconciliation across route unmount/remount, duplicate-attempt prevention, and no automatic stock POST retry. Existing Phase 1–5 tests ran in the same full suite.
+
+| Run ID | Date | Command/environment | Result | Captured log/source | Status |
+|---|---|---|---|---|---|
+| T-016a | 2026-12-08 | `frontend`: `node_modules/.bin/vitest.cmd run --configLoader runner` | Exit 0; 81 passed across 3 test files. | Full Vitest output observed during this implementation; App and API test files | VERIFIED |
+| T-016b | 2026-12-08 | `frontend`: `npm.cmd run lint` | Exit 0; no Oxlint diagnostics. | Command output observed during this implementation | VERIFIED |
+| T-016c | 2026-12-08 | `frontend`: `node_modules/.bin/vite.cmd build --configLoader runner` | Exit 0; Vite production build completed (58 modules transformed). | Build output observed during this implementation | VERIFIED |
+| T-016d | 2026-12-08 | repository: `git diff --check -- frontend docs/codex-evidence` | Exit 0; only LF-to-CRLF normalization warnings for modified Markdown files. | Command output observed after evidence updates | VERIFIED |
+
+Test iterations: the first complete `App.test.jsx` run had 48 passed and 8 failed due to selectors that assumed an operation-review step or exact link label across route changes; follow-up runs reduced the failures to 3, then 1 as the selectors were corrected. The targeted paired-reconciliation test initially lacked a catalogue fixture, then expected 3 balance calls despite the catalogue loading two visible-page balances; after correcting both test assumptions, the targeted test passed. A later App suite and the final full suite passed. No backend or browser E2E, database, migration, or dependency-install check was run.
+
+## 2026-12-08 Frontend MVP Milestone 2, Phase 7 verification
+
+Mocked App/jsdom tests verify session-scoped ID persistence and remount restoration before controls are enabled, product isolation, clearing one marker without clearing another, paired-success clearing, persisted state on reconciliation failure, malformed storage, read/write exceptions, repeated uncertain outcomes, and no automatic stock-operation retry. Existing Phase 1–6 frontend tests ran in the same full suite.
+
+| Run ID | Date | Command/environment | Result | Captured log/source | Status |
+|---|---|---|---|---|---|
+| T-017a | 2026-12-08 | `frontend`: `node_modules/.bin/vitest.cmd run --configLoader runner` | Exit 0; 88 passed across 3 test files. | Full Vitest output observed during this implementation | VERIFIED |
+| T-017b | 2026-12-08 | `frontend`: `npm.cmd run lint` | Exit 0; no Oxlint diagnostics. | Oxlint output observed during this implementation | VERIFIED |
+| T-017c | 2026-12-08 | `frontend`: `node_modules/.bin/vite.cmd build --configLoader runner` | Exit 0; 58 modules transformed; production bundles emitted. | Vite output observed during this implementation | VERIFIED |
+| T-017d | 2026-12-08 | repository: `git diff --check -- frontend docs/codex-evidence` | Exit 0; only LF-to-CRLF normalization warnings for modified Markdown files. | Command output observed after evidence updates | VERIFIED |
+
+The first focused App run had 59 passed and 5 failed because added assertions assumed the operation review panel survived a remount and did not account for the still-filled quantity after returning to edit; one assertion also queried the edit-form selector while the panel remained in review mode. The selectors and test flow were corrected; focused storage/session reruns passed, followed by the full 88-test suite. No live backend, browser E2E, application database, migration, or dependency installation was used.
+
+## 2026-12-08 Frontend MVP Milestone 2, Phase 8 verification
+
+App/jsdom coverage checks required product fields and first-invalid focus, decimal precision and correction, backend product 422 association, required stock quantity, quantity precision and correction, adjustment reason, backend stock 422 field association, and continued operation/error guard behavior. Full Phase 1–7 tests ran in the same suite.
+
+| Run ID | Date | Command/environment | Result | Captured log/source | Status |
+|---|---|---|---|---|---|
+| T-018a | 2026-12-08 | `frontend`: `node_modules/.bin/vitest.cmd run --configLoader runner` | Exit 0; 90 passed across 3 test files. | Full Vitest output observed during this implementation | VERIFIED |
+| T-018b | 2026-12-08 | `frontend`: `npm.cmd run lint` | Exit 0; no Oxlint diagnostics. | Oxlint output observed during this implementation | VERIFIED |
+| T-018c | 2026-12-08 | `frontend`: `node_modules/.bin/vite.cmd build --configLoader runner` | Exit 0; 59 modules transformed; production bundles emitted. | Vite output observed during this implementation | VERIFIED |
+| T-018d | 2026-12-08 | repository: `git diff --check -- frontend docs/codex-evidence` | Exit 0; only LF-to-CRLF normalization warnings for modified Markdown files. | Command output observed after Phase 8 evidence updates | VERIFIED |
+
+Test iterations: the first focused validation selection had 3 failures due duplicate summary/inline message queries and the stock panel keeping the review-only view after a 422; it was changed to assert both message locations and return to the editable form for server validation. The first integrated App run had 6 failures including those selector/workflow assumptions; corrected focused tests passed (6 selected) and the integrated App suite passed (66 tests), followed by the full 90-test suite. No browser E2E, live backend, application database, migration, or dependency installation was used.
+
+## 2026-12-08 Frontend MVP Milestone 2, Phase 10 cross-tab safety verification
+
+Focused mocked tests exercise concurrent same-product POST exclusion while the first request is pending, independent products progressing concurrently, storage-event updates, persisted markers after reload/crash, definitive rejection cleanup, uncertain and server-error retention, successful paired reconciliation, failed/stale reconciliation, malformed state, storage write/removal errors, unsupported Web Locks, listener installation failure, and no automatic POST retry. The full suite includes Phase 1–9 regression tests.
+
+| Run ID | Date | Command/environment | Result | Captured log/source | Status |
+|---|---|---|---|---|---|
+| T-020a | 2026-12-08 | `frontend`: `.\node_modules\.bin\vitest.cmd run --configLoader runner src/components/stockOperationCoordination.test.js src/App.test.jsx --reporter=dot` | Exit 0; 82 passed across 2 files. | Focused output observed during Phase 10 verification | VERIFIED |
+| T-020b | 2026-12-08 | `frontend`: `.\node_modules\.bin\vitest.cmd run --configLoader runner` | Exit 0; 106 passed across 4 files. | Full Vitest output observed during Phase 10 verification | VERIFIED |
+| T-020c | 2026-12-08 | `frontend`: `npm.cmd run lint` | Exit 0; no diagnostics. | Oxlint output observed on final rerun | VERIFIED |
+| T-020d | 2026-12-08 | `frontend`: `.\node_modules\.bin\vite.cmd build --configLoader runner` | Exit 0; 60 modules transformed; production bundles emitted. | Vite output observed on final rerun | VERIFIED |
+| T-020e | 2026-12-08 | repository: `git diff --check -- frontend docs/codex-evidence README.md` | Exit 0; no whitespace errors; only LF-to-CRLF normalization warnings for modified Markdown. | Git output observed after Phase 10 documentation updates | VERIFIED |
+
+Test iterations: the first coordination/App run had 3 failures: the lock test double expected a promise rejection although unsupported-lock detection throws synchronously, and two App assertions reflected Phase 7 tab-only storage and an earlier fail-closed path. Tests and integration expectations were updated for origin-wide markers and fail-closed preflight; focused reruns passed (78, then 80, then final 82 tests). The full final suite passed 106 tests. The first lint run exited 0 with one `react/set-state-in-effect` warning in the required pre-paint fail-closed listener path; a narrow documented Oxlint suppression was added and the final lint rerun had no diagnostics. The production build and scoped diff check passed. All API/lock/storage tests are mocked. No browser E2E, live backend, application database, migration, or dependency installation was used.
+
+## 2026-12-10 Latest reported frontend verification
+
+The following are the latest reported results across reconciliation arithmetic validation and the three App test fixture corrections. T-021a is the focused coordination run after arithmetic validation; the fixture-specific and full-suite runs followed the App test corrections. The earlier T-020 results above remain historical Phase 10 results and have not been overwritten.
+
+| Run ID | Date | Command/environment | Result | Scope and evidence |
+|---|---|---|---|---|
+| T-021a | 2026-12-10 | `frontend`: `.\node_modules\.bin\vitest.cmd run --configLoader runner src/components/stockOperationCoordination.test.js` | Exit 0; 75 passed. | Focused stock-operation reconciliation suite. |
+| T-021b | 2026-12-10 | `frontend`: targeted Vitest run in `src/App.test.jsx` | Exit 0; 3 passed. | The three corrected reconciliation fixture tests. |
+| T-021c | 2026-12-10 | `frontend`: `.\node_modules\.bin\vitest.cmd run --configLoader runner` | Exit 0; 167 passed across 4 files. | Full frontend Vitest suite after fixture correction. |
+| T-021d | 2026-12-10 | `frontend`: `npm run lint` | Exit 0; no diagnostics. | Oxlint. |
+| T-021e | 2026-12-10 | `frontend`: `npm run build -- --outDir <isolated session temporary directory>` | Exit 0; 60 modules transformed and production bundles emitted. | Temporary build output was removed after verification. |
+| T-021f | 2026-12-10 | repository: `git diff --check -- frontend/src/components/stockOperationCoordination.js frontend/src/components/stockOperationCoordination.test.js docs/ARCHITECTURE.md` and `git diff --check -- frontend/src/App.test.jsx` | Exit 0 for both commands. | Scoped working-tree checks for the four corrected files. |
+| T-021g | 2026-12-10 | repository: `git diff --cached --check` | Exit 0. | Cached staged-set whitespace check. |
+
+These results do not establish live-browser end-to-end behavior, real-browser multi-tab behavior, backend end-to-end behavior, or database/migration verification. No application database was accessed for these frontend checks. The accepted crash-window race remains: another tab may reconcile and clear a marker before an in-flight original POST commits, so manual stock operations are not guaranteed exactly-once. No automatic POST retry was added.

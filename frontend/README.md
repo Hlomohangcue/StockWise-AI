@@ -1,16 +1,19 @@
-# React + Vite
+# StockWise AI frontend
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+The authenticated frontend currently provides owner/staff sign-in, a shared product catalogue at `/app/inventory`, product details with read-only movement history, and owner-only product administration.
 
-Currently, two official plugins are available:
+The catalogue reads the paginated product API and fetches balances for products on the visible page. It supports the backend's All, Active, and Inactive product filters and shows SKU, name, category, unit, activity, and on-hand quantity. Selecting a product opens its details and paginated movement history. Both owners and staff can browse. Owners can create, edit, deactivate, and reactivate products, and record stock receipts, issues, and target-balance adjustments from product details. Stock operations require a review and confirmation, and show the backend's movement and resulting balance. Staff retain read-only access. The issue API prevents negative balances; the interface reports its shared insufficient-stock/update conflict and advises refreshing before retry. Product search and arbitrary sorting are not supported.
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+Quantities are entered as decimal text with up to three decimal places. Adjustments set a target balance, require a reason, and may return a successful no-change response with no movement. The frontend does not calculate stock balances or send actor identities. Operation calls use the credentialed API client and backend authorization remains authoritative. The UI refreshes the confirmed balance and movement history after successful operations. If a stock request loses its response or the connection fails, the result may be uncertain. A per-product shared marker blocks other tabs before a stock-changing request is sent and remains until both balance and movement history reconcile. The owner should inspect refreshed state before deciding whether to submit again. No stock-changing request is automatically retried. It does not provide sales, procurement, reorder automation, analytics, CSV, or AI features.
 
-## React Compiler
+Cross-tab reservations are stored in origin-wide `localStorage` as product IDs, operation IDs, and status only. Web Locks serialize reservations for the same product and protect shared-state updates; the `storage` event updates other open tabs. Phase 7 `sessionStorage` markers are imported into shared storage under the lock so existing same-tab guards remain protected. Balances, movements, credentials, and tokens are never stored. Web Locks are required; MDN marks the API widely available across browsers since 2022, and browsers expose it only in secure contexts (HTTPS and loopback localhost). If locking, storage, or event monitoring is missing, malformed, or fails, stock controls fail closed rather than bypassing coordination. A tab crash or close leaves its marker in place because the request may have reached the backend. An owner must reconcile balance and movement history before that product unlocks. Definitive client rejections release their reservation; ambiguous timeout/server errors, transport errors, and invalid successful responses remain locked until both reconciliation reads succeed. Markers are same-origin and browser-profile scoped; they do not coordinate across devices or separate browser profiles. There is no automatic marker expiry because that could unlock an operation whose result is unknown.
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+The Vite development server proxies `/api` to `VITE_API_PROXY_TARGET`, defaulting to `http://127.0.0.1:8000`. The backend must be running with an authenticated owner or staff session for the catalogue to load.
 
-## Expanding the Oxlint configuration
+Product administration and stock-operation forms show validation messages beside invalid fields, associate them with the controls for assistive technology, and focus the first invalid control after submission. Recognized backend validation fields map to the same messages; unrecognized errors remain in an alert summary. Stock-operation review and uncertain-outcome guard behavior remain in effect.
 
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and Oxlint's TypeScript related rules in your project.
+Frontend checks use the existing scripts:
+
+- `npm test`
+- `npm run lint`
+- `npm run build`

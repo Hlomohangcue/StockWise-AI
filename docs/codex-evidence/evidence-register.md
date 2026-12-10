@@ -2,7 +2,7 @@
 
 **Initial evidence capture/review date:** 2026-11-30.
 
-**Latest update/reconciliation date:** 2026-12-07.
+**Latest update/reconciliation date:** 2026-12-10.
 
 The original review date is preserved as historical context; the latest date refers only to the evidence reconciliation, not to every underlying artifact.
 
@@ -69,3 +69,123 @@ The observed Git history has four commits, all on the linear `main` history:
 Author and committer display names match in the recorded history. Email addresses are intentionally omitted. Commit timestamps establish commit metadata, not idea conception, repository hosting creation, or which AI tool contributed to a change.
 
 The table above is preserved as the initial evidence-pack snapshot. Later milestones are recorded in `05-review/inventory-and-documentation-follow-up-2026-11-30.md` and must not be retroactively attributed to this initial capture.
+
+## 2026-12-08 Frontend MVP Milestone 2, Phase 1 additions
+
+| Evidence ID | Stage | Description | Source | Date | Verification status | Notes |
+|---|---|---|---|---|---|---|
+| B-010 | Build | Inventory API foundation and shared read-only product catalogue | `frontend/src/api/inventory.js`, `frontend/src/api/client.js`, `frontend/src/pages/InventoryPage.jsx`, `frontend/src/App.jsx`, `frontend/src/components/AppShell.jsx`, and related tests | 2026-12-08 | VERIFIED | Uses verified list/detail/balance GET contracts. Owner and staff can read the paginated catalogue; page balances load with bounded concurrency, cancellation, and successful-response caching. No mutations, search, or dashboard were added. Work remains uncommitted. |
+| R-003 | Review | Frontend inventory Phase 1 contract and implementation review | `05-review/inventory-frontend-phase-1-review-2026-12-08.md` | 2026-12-08 | VERIFIED | Source review records verified API behavior, phase boundary, limitations, and test evidence. No backend or database was used. |
+| T-011a | Test | Frontend Phase 1 API/catalogue tests | `frontend`: `vitest run --configLoader runner` via `node_modules/.bin/vitest.cmd`; `App.test.jsx` and `api/inventory.test.js` | 2026-12-08 | VERIFIED | Exit 0; 34 tests passed across 3 files with mocked API responses, including decimal-lexeme preservation. |
+| T-011b | Test | Frontend Phase 1 lint | `frontend`: `npm.cmd run lint` | 2026-12-08 | VERIFIED | Exit 0; no Oxlint diagnostics. |
+| T-011c | Test | Frontend Phase 1 production build | `frontend`: `node_modules/.bin/vite.cmd build --configLoader runner` | 2026-12-08 | VERIFIED | Exit 0; Vite transformed 53 modules and completed the production build. Default config bundling could not read `../../..` in the restricted execution environment. |
+| D-011 | Document | Frontend Phase 1 scope, contract, implementation, and verification records | Frontend README; Understand, Plan, Build, Test, Review, Document reports and this register | 2026-12-08 | VERIFIED | Records implemented behavior and observed checks. No release status changed; changes remain uncommitted. |
+
+## 2026-12-08 Frontend MVP Milestone 2, Phase 2 additions
+
+| Evidence ID | Stage | Description | Source | Date | Verification status | Notes |
+|---|---|---|---|---|---|---|
+| B-011 | Build | Product details and read-only product movement history | `frontend/src/pages/ProductDetailsPage.jsx`, `frontend/src/api/inventory.js`, linked catalogue route, CSS, and frontend tests | 2026-12-08 | VERIFIED | Uses verified product, balance, and per-product movement routes; both roles are read-only. Decimal lexemes are preserved and movement pages follow server pagination/order. No product or stock mutations were added. |
+| R-004 | Review | Frontend inventory Phase 2 contract and implementation review | `05-review/inventory-frontend-phase-2-review-2026-12-08.md` | 2026-12-08 | VERIFIED | Records schemas, pagination, ordering, role access, review scope, and limitations. |
+| T-012a | Test | Frontend Phase 2 details and movement tests | `frontend`: `vitest run --configLoader runner` via `node_modules/.bin/vitest.cmd`; `App.test.jsx` and `api/inventory.test.js` | 2026-12-08 | VERIFIED | Exit 0; 44 tests passed across 3 files. Includes API errors, session expiry, decimal preservation, and read-only controls. |
+| T-012b | Test | Frontend Phase 2 lint | `frontend`: `npm.cmd run lint` | 2026-12-08 | VERIFIED | Exit 0; no Oxlint diagnostics. |
+| T-012c | Test | Frontend Phase 2 production build | `frontend`: `node_modules/.bin/vite.cmd build --configLoader runner` | 2026-12-08 | VERIFIED | Exit 0; Vite transformed 54 modules and completed the build. |
+| D-012 | Document | Frontend Phase 2 product detail/history documentation and evidence | Frontend README; Understand, Plan, Build, Test, Review, Document reports and this register | 2026-12-08 | VERIFIED | Phase 1 evidence is retained; no release status changed. |
+
+## 2026-12-08 Frontend MVP Milestone 2, Phase 3 additions
+
+| Evidence ID | Stage | Description | Source | Date | Verification status | Notes |
+|---|---|---|---|---|---|---|
+| B-012 | Build | Owner-only product creation, partial editing, deactivation, and reactivation | `frontend/src/api/inventory.js`, `frontend/src/pages/ProductFormPage.jsx`, `frontend/src/pages/InventoryPage.jsx`, `frontend/src/pages/ProductDetailsPage.jsx`, `frontend/src/App.jsx`, `frontend/src/api/client.js`, and related tests | 2026-12-08 | VERIFIED | Uses verified owner-only POST/PATCH/DELETE product routes. Staff retain read-only pages. No stock-operation controls were added. Work remains uncommitted. |
+| R-005 | Review | Frontend inventory Phase 3 contract and implementation review | `05-review/product-admin-frontend-phase-3-review-2026-12-08.md` | 2026-12-08 | VERIFIED | Records schemas, permissions, review findings, limitations, and observed tests/lint/build. |
+| T-013a | Test | Frontend Phase 3 administration and API tests | `frontend`: `node_modules/.bin/vitest.cmd run --configLoader runner`; `App.test.jsx`, `api/inventory.test.js`, and `api/client.test.js` | 2026-12-08 | VERIFIED | Exit 0; 54 passed across 3 test files. API responses are mocked; no backend/database access. |
+| T-013b | Test | Frontend Phase 3 lint | `frontend`: `npm.cmd run lint` | 2026-12-08 | VERIFIED | Exit 0; no Oxlint diagnostics. |
+| T-013c | Test | Frontend Phase 3 production build | `frontend`: `node_modules/.bin/vite.cmd build --configLoader runner` | 2026-12-08 | VERIFIED | Exit 0; 55 modules transformed. |
+| D-013 | Document | Frontend Phase 3 product administration documentation and evidence | Frontend README; Understand, Plan, Build, Test, Review, Document reports and this register | 2026-12-08 | VERIFIED | Phase 1/2 evidence retained. No release status changed; no commit/push. |
+
+## 2026-12-08 Frontend MVP Milestone 2, Phase 4 additions
+
+| Evidence ID | Stage | Description | Source | Date | Verification status | Notes |
+|---|---|---|---|---|---|---|
+| B-013 | Build | Owner-only receive, issue, and target-balance adjustment UI in product details | `frontend/src/api/inventory.js`, `frontend/src/components/StockOperationPanel.jsx`, `frontend/src/pages/ProductDetailsPage.jsx`, styles, and frontend tests | 2026-12-08 | VERIFIED | Uses verified receive/issue/adjustment POST routes; decimal quantities stay strings, operations require review/confirm, and successful responses trigger balance/history refresh. Staff remain read-only; no actor id sent. |
+| R-006 | Review | Frontend inventory Phase 4 contract and implementation review | `05-review/stock-operations-frontend-phase-4-review-2026-12-08.md` | 2026-12-08 | VERIFIED | Captures response/request contracts, shared issue 409 limitation, tests, and client uncertainty after network failure. |
+| T-014a | Test | Frontend Phase 4 operations and regression tests | `frontend`: `node_modules/.bin/vitest.cmd run --configLoader runner`; `App.test.jsx`, `api/inventory.test.js`, and `api/client.test.js` | 2026-12-08 | VERIFIED | Corrected full run exit 0; 63 passed across 3 files. First run had 60 passed and 1 existing assertion failure, documented in test results. Mock APIs only. |
+| T-014b | Test | Frontend Phase 4 lint | `frontend`: `npm.cmd run lint` | 2026-12-08 | VERIFIED | Exit 0; no Oxlint diagnostics. |
+| T-014c | Test | Frontend Phase 4 production build | `frontend`: `node_modules/.bin/vite.cmd build --configLoader runner` | 2026-12-08 | VERIFIED | Exit 0; 56 modules transformed. |
+| D-014 | Document | Frontend Phase 4 stock-operation documentation and evidence | Frontend README; Understand, Plan, Build, Test, Review, Document reports and this register | 2026-12-08 | VERIFIED | Phase 1–3 evidence retained. No live E2E/release claim; no commit/push. |
+
+## 2026-12-08 Frontend MVP Milestone 2, Phase 5 additions
+
+| Evidence ID | Stage | Description | Source | Date | Verification status | Notes |
+|---|---|---|---|---|---|---|
+| B-014 | Build | Inventory reliability hardening for balance ordering and uncertain stock-operation results | `frontend/src/pages/ProductDetailsPage.jsx`, `frontend/src/api/client.js`, `frontend/src/api/inventory.js`, `frontend/src/components/StockOperationPanel.jsx`, and related tests | 2026-12-08 | VERIFIED | Generation guards prevent stale balance reads from replacing confirmed balances; stock POST network/body failures are marked uncertain and require reconciliation. Backend/API unchanged. |
+| R-007 | Review | Phase 5 reliability review | `05-review/inventory-reliability-hardening-phase-5-review-2026-12-08.md` | 2026-12-08 | VERIFIED | Records addressed findings, verification, and remaining no-idempotency limitation. |
+| T-015a | Test | Focused Phase 5 regression tests | `frontend`: `node_modules/.bin/vitest.cmd run --configLoader runner src/App.test.jsx src/api/client.test.js src/api/inventory.test.js` | 2026-12-08 | VERIFIED | Initial run 69 passed/1 failed from a missing callback prop; corrected run 70 passed across 3 files. |
+| T-015b | Test | Full frontend Vitest suite | `frontend`: `node_modules/.bin/vitest.cmd run --configLoader runner` | 2026-12-08 | VERIFIED | Exit 0; 72 passed across 3 files, including Phase 1–4 regression coverage. |
+| T-015c | Test | Frontend lint | `frontend`: `npm.cmd run lint` | 2026-12-08 | VERIFIED | Exit 0; no Oxlint diagnostics. |
+| T-015d | Test | Frontend production build | `frontend`: `node_modules/.bin/vite.cmd build --configLoader runner` | 2026-12-08 | VERIFIED | Exit 0; 56 modules transformed. |
+| T-015e | Test | Scoped whitespace check | `git diff --check -- frontend docs/codex-evidence` | 2026-12-08 | VERIFIED | Exit 0; only Markdown LF/CRLF conversion warnings. |
+| D-015 | Document | Phase 5 reliability behavior and evidence record | Frontend README; Understand, Plan, Build, Test, Review, Document reports and this register | 2026-12-08 | VERIFIED | Historical Phase 1–4 records retained; no root README or release status change. |
+
+## 2026-12-08 Frontend MVP Milestone 2, Phase 6 additions
+
+| Evidence ID | Stage | Description | Source | Date | Verification status | Notes |
+|---|---|---|---|---|---|---|
+| B-015 | Build | App-level per-product uncertain stock-operation guards and paired reconciliation | `frontend/src/components/UncertainStockOperationProvider.jsx`, `frontend/src/components/uncertainStockOperationContext.js`, `frontend/src/App.jsx`, `frontend/src/pages/ProductDetailsPage.jsx`, `frontend/src/components/StockOperationPanel.jsx`, and tests | 2026-12-08 | VERIFIED | Guard survives route unmounts; clear requires both balance and movement reads in the same current attempt. Other products remain usable. In-memory state does not survive full reload. |
+| R-008 | Review | Phase 6 navigation-persistence and reconciliation review | `05-review/uncertain-stock-operation-phase-6-review-2026-12-08.md` | 2026-12-08 | VERIFIED | Records navigation, failure, overlap, product-isolation, and full-reload boundary. |
+| T-016a | Test | Full Phase 6 frontend regression suite | `frontend`: `node_modules/.bin/vitest.cmd run --configLoader runner` | 2026-12-08 | VERIFIED | Exit 0; 81 passed across 3 files. Initial App test attempts had selector/fixture expectation failures, corrected before the full passing run. |
+| T-016b | Test | Frontend lint | `frontend`: `npm.cmd run lint` | 2026-12-08 | VERIFIED | Final run exit 0; no Oxlint diagnostics. |
+| T-016c | Test | Frontend production build | `frontend`: `node_modules/.bin/vite.cmd build --configLoader runner` | 2026-12-08 | VERIFIED | Exit 0; 58 modules transformed. |
+| T-016d | Test | Scoped whitespace check | `git diff --check -- frontend docs/codex-evidence` | 2026-12-08 | VERIFIED | Exit 0 after Phase 6 evidence updates; Git reported only LF-to-CRLF normalization warnings for modified Markdown files. |
+| D-016 | Document | Phase 6 behavior and evidence record | Frontend README; Understand, Plan, Build, Test, Review, Document reports and this register | 2026-12-08 | VERIFIED | Historical Phase 1–5 evidence retained; root README and release status untouched. |
+
+## 2026-12-08 Frontend MVP Milestone 2, Phase 7 additions
+
+| Evidence ID | Stage | Description | Source | Date | Verification status | Notes |
+|---|---|---|---|---|---|---|
+| B-016 | Build | Session-persisted per-product unresolved guards | `frontend/src/components/UncertainStockOperationProvider.jsx`, `StockOperationPanel.jsx`, `ProductDetailsPage.jsx`, `App.test.jsx` | 2026-12-08 | VERIFIED | Persists only unresolved product IDs; synchronous restore; failed/malformed storage fails closed. |
+| R-009 | Review | Phase 7 session-persistence review | `05-review/uncertain-stock-operation-phase-7-review-2026-12-08.md` | 2026-12-08 | VERIFIED | Documents restore ordering, reconciliation persistence, storage failures, and tab-session limit. |
+| T-017a | Test | Full frontend Vitest suite | `frontend`: `node_modules/.bin/vitest.cmd run --configLoader runner` | 2026-12-08 | VERIFIED | Exit 0; 88 passed across 3 files. |
+| T-017b | Test | Frontend Oxlint | `frontend`: `npm.cmd run lint` | 2026-12-08 | VERIFIED | Exit 0; no diagnostics. |
+| T-017c | Test | Frontend production build | `frontend`: `node_modules/.bin/vite.cmd build --configLoader runner` | 2026-12-08 | VERIFIED | Exit 0; 58 modules transformed. |
+| T-017d | Test | Scoped whitespace check | `git diff --check -- frontend docs/codex-evidence` | 2026-12-08 | VERIFIED | Exit 0 after Phase 7 evidence updates; Git emitted only LF-to-CRLF normalization warnings for modified Markdown. |
+| D-017 | Document | Phase 7 behavior and evidence record | Frontend README; Understand, Plan, Build, Test, Review, Document reports and this register | 2026-12-08 | VERIFIED | Phase 1–6 history retained; root README unchanged; release not marked shipped. |
+
+## 2026-12-08 Frontend MVP Milestone 2, Phase 8 additions
+
+| Evidence ID | Stage | Description | Source | Date | Verification status | Notes |
+|---|---|---|---|---|---|---|
+| B-017 | Build | Field-level accessible validation for product and stock forms | `frontend/src/utils/fieldValidation.js`, `frontend/src/pages/ProductFormPage.jsx`, `frontend/src/components/StockOperationPanel.jsx`, `frontend/src/App.css`, `frontend/src/App.test.jsx` | 2026-12-08 | VERIFIED | Inline messages, conditional ARIA state, first-invalid focus, backend 422 mapping, existing guard retained. |
+| R-010 | Review | Phase 8 field validation/accessibility review | `05-review/field-validation-accessibility-phase-8-review-2026-12-08.md` | 2026-12-08 | VERIFIED | Records label/error associations, keyboard focus, 422 behavior, and guard regression review. |
+| T-018a | Test | Full frontend Vitest suite | `frontend`: `node_modules/.bin/vitest.cmd run --configLoader runner` | 2026-12-08 | VERIFIED | Exit 0; 90 passed across 3 files. |
+| T-018b | Test | Frontend Oxlint | `frontend`: `npm.cmd run lint` | 2026-12-08 | VERIFIED | Exit 0; no diagnostics. |
+| T-018c | Test | Frontend production build | `frontend`: `node_modules/.bin/vite.cmd build --configLoader runner` | 2026-12-08 | VERIFIED | Exit 0; 59 modules transformed. |
+| T-018d | Test | Scoped whitespace check | `git diff --check -- frontend docs/codex-evidence` | 2026-12-08 | VERIFIED | Exit 0 after Phase 8 evidence updates; Git emitted only LF-to-CRLF normalization warnings for modified Markdown. |
+| D-018 | Document | Phase 8 behavior and evidence record | Frontend README; Understand, Plan, Build, Test, Review, Document reports and this register | 2026-12-08 | VERIFIED | Phase 1–7 history retained; root README unchanged; release not marked shipped. |
+
+## 2026-12-08 Phase 9 root README alignment
+
+| Evidence ID | Stage | Description | Source | Date | Verification status | Notes |
+|---|---|---|---|---|---|---|
+| R-011 | Review | Root README fact/alignment review | `05-review/root-readme-documentation-alignment-phase-9-review-2026-12-08.md` | 2026-12-08 | VERIFIED | Implementation status, setup, commands, currency/precision, security, and limitations checked against source/docs. |
+| T-019 | Check | Scoped documentation whitespace check | `git diff --check -- README.md docs/codex-evidence` | 2026-12-08 | VERIFIED | Exit 0; Git emitted only LF-to-CRLF normalization warnings for modified Markdown files. |
+| D-019 | Document | Root README current-state alignment | `README.md` | 2026-12-08 | VERIFIED | Replaces obsolete frontend-starter status with current capabilities and verified developer instructions; no app tests run. |
+
+## 2026-12-08 Frontend MVP Milestone 2, Phase 10 additions
+
+| Evidence ID | Stage | Description | Source | Date | Verification status | Notes |
+|---|---|---|---|---|---|---|
+| B-018 | Build | Origin-wide cross-tab stock-operation reservations and reconciliation | `frontend/src/components/stockOperationCoordination.js`, `UncertainStockOperationProvider.jsx`, `StockOperationPanel.jsx`, `ProductDetailsPage.jsx` | 2026-12-08 | VERIFIED | Submission and reconciliation acquire the per-product Web Lock separately. The persistent marker protects unresolved state between phases; a shared-state lock serializes marker updates; the accepted crash-window race remains, so manual operations are not guaranteed exactly-once. |
+| R-012 | Review | Phase 10 cross-tab stock-operation safety review | `05-review/cross-tab-stock-operation-safety-phase-10-review-2026-12-08.md` | 2026-12-08 | VERIFIED | Records browser support, fail-closed behavior, crash recovery, and same-origin/profile limits. |
+| T-020a | Test | Focused cross-tab and stock-operation tests | `frontend`: `.\node_modules\.bin\vitest.cmd run --configLoader runner src/components/stockOperationCoordination.test.js src/App.test.jsx --reporter=dot` | 2026-12-08 | VERIFIED | Exit 0; 82 passed across 2 files. |
+| T-020b | Test | Full frontend Vitest suite | `frontend`: `.\node_modules\.bin\vitest.cmd run --configLoader runner` | 2026-12-08 | VERIFIED | Exit 0; 106 passed across 4 files. |
+| T-020c | Test | Frontend Oxlint | `frontend`: `npm.cmd run lint` | 2026-12-08 | VERIFIED | Final rerun exit 0; no diagnostics. |
+| T-020d | Test | Frontend production build | `frontend`: `.\node_modules\.bin\vite.cmd build --configLoader runner` | 2026-12-08 | VERIFIED | Exit 0; 60 modules transformed. |
+| T-020e | Test | Scoped diff whitespace check | `git diff --check -- frontend docs/codex-evidence README.md` | 2026-12-08 | VERIFIED | Exit 0; only LF-to-CRLF normalization warnings. |
+| D-020 | Document | Phase 10 cross-tab coordination and browser limitations | `frontend/README.md`; Phase 10 Understand, Plan, Build, Test, Review, Document records | 2026-12-08 | VERIFIED | Phase 1–9 records preserved. No backend, database, dependency, release, or commit changes. |
+
+## 2026-12-10 frontend reconciliation verification report
+
+| Evidence ID | Stage | Description | Source | Date | Verification status | Notes |
+|---|---|---|---|---|---|---|
+| T-021 | Test | Latest reported reconciliation, App fixture, and frontend verification results | `04-test/test-results.md` (T-021a–g) | 2026-12-10 | PARTIALLY VERIFIED | Previously reported: 75 focused tests; 167 across four frontend files; lint, isolated build (60 modules), and relevant diff checks passed. Not rerun for this remediation; these results do not establish that the current staged snapshot passed or verify browser, backend E2E, migration execution, or database behavior. |

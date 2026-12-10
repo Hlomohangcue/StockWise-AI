@@ -1,6 +1,6 @@
 # StockWise AI Architecture
 
-**Status:** approved target architecture; most features in this document are not yet implemented. See [MVP implementation plan](MVP_IMPLEMENTATION_PLAN.md) for current status and sequence.
+**Status:** architecture and implementation reference. The current-state column describes implemented capabilities; the target column and identified future flows describe approved work that is not yet implemented. See [MVP implementation plan](MVP_IMPLEMENTATION_PLAN.md) for the approved sequence.
 
 ## Goals and boundaries
 
@@ -13,21 +13,25 @@ The initial deployment is **one business per installation**. Do not add a Busine
 | Area | Verified current state | Approved target |
 |---|---|---|
 | Backend | FastAPI application with product, inventory, sales, and local authentication routers; schemas, services, SQLAlchemy models, and backend tests. | Retain this separation; add returns/corrections, tracking, reorder, dashboard, AI explanation, purchasing, and CSV services/routes. |
-| Database | SQLite; products, balances, movements, sales/items, users, and sessions; working-tree Alembic revisions through `0008_inventory_movement_actor_required` and explicit migration safety tools. The chain is 0006 → 0007 → 0008. Product unit changes are guarded by service validation and a SQLite trigger once a balance row or movement exists. New sales/generated ISSUE and manual RECEIVE/ISSUE/ADJUSTMENT movements persist the authenticated owner actor; legacy values remain NULL. New movement inserts without actors are rejected by application validation and a SQLite trigger. | Continue reviewed Alembic changes for tracking, compensation, and purchasing records. |
+| Database | SQLite; products, balances, movements, sales/items, users, and sessions; working-tree Alembic revisions through `0012_sale_idempotency_validation` (revisions 0001–0012) and explicit migration safety tools. Product unit changes are guarded by service validation and a SQLite trigger once a balance row or movement exists. New sales/generated ISSUE and manual RECEIVE/ISSUE/ADJUSTMENT movements persist the authenticated owner actor; legacy values remain NULL. New movement inserts without actors are rejected by application validation and a SQLite trigger. | Continue reviewed Alembic changes for tracking, compensation, and purchasing records. |
 | Security | Local owner/staff identities, controlled owner bootstrap, Argon2id login, hash-only opaque sessions, `/me`, logout, owner-managed staff lifecycle, staff password change, Origin checks, and process-local login limiting. Implemented product, inventory, and sales routes enforce owner/staff access and temporary-password restrictions. | Apply the same boundary to future business routes. Frontend controls are not a security boundary. |
-| Frontend | React/Vite starter page. | Authenticated owner/staff workflows, role-aware navigation, and API client. |
+| Frontend | React/Vite application with login, session restoration and logout; protected routes and role-aware navigation; paginated product catalogue with activity filters and visible-page balances; product details and read-only movement history; owner-only product administration and stock operations. A credentialed API client preserves decimal values. A provider coordinates unresolved stock operations across same-origin tabs. There is no sales, procurement, reorder, analytics, or AI user interface. | Approved future sales and other workflows described in the PRD and implementation plan. |
 | Deployment | No Docker/Compose files were found. | Docker/Compose with persistent SQLite and one application writer. |
 
-The current implementation facts above describe the implementation at this milestone. Do not treat target capabilities as implemented unless listed in the current column.
+Treat only capabilities in the current-state column and the implemented details below as available. Target capabilities are not claims of implementation.
 
 ## Component responsibilities
 
-- **React/Vite frontend:** forms, navigation, loading/error states, session UX, and presentation of API responses. It does not calculate authoritative reorder values or enforce authorization.
+- **React/Vite frontend:** login and session UX, protected routing, role-aware navigation, and product/inventory forms and views. Its credentialed API client calls the FastAPI routes and presents their responses; it does not replace server authorization or calculate stock balances. `AuthProvider` restores the current identity through the authentication API. `UncertainStockOperationProvider` keeps operation markers and reconciliation state above the route tree.
 - **FastAPI routes:** HTTP validation/status mapping, authentication and role dependencies, and delegation to services.
 - **Pydantic schemas:** request/response validation and conversion between API Decimal values and database integer minor units.
-- **Backend services:** product, inventory, sales, correction, reorder, dashboard, purchasing, CSV, and AI orchestration rules.
+- **Implemented backend services:** product, inventory, and sales rules, plus local authentication and staff lifecycle. Future correction, reorder, dashboard, purchasing, CSV, and AI orchestration remain planned.
 - **SQLAlchemy models/database:** constraints, relationships, session handling, and persistence. SQLite remains the MVP database.
-- **AI explanation service:** receives verified structured results and returns explanations only. It cannot mutate data or override deterministic calculations.
+- **Future AI explanation service:** if implemented, it will receive verified structured results and return explanations only; it will not mutate data or override deterministic calculations.
+
+The product API supplies catalogue pagination (`page`, `page_size`) and active/inactive filtering (`is_active`). The inventory API supplies product balances and paginated movement history. Both owners and staff may read these views. Owners may create/update/deactivate products and receive, issue, or adjust stock. The product form sends create and partial-update requests; the details page presents balance and newest-first movement pages. Staff see read-only product and inventory views. Product units become immutable after a balance row or movement exists, enforced by the backend.
+
+The frontend API client includes credentials and preserves product price and stock Decimal values as strings. It does not send movement actor IDs; the authenticated backend principal supplies the actor. Normal role and input validation is enforced by the API, independently of frontend route and control restrictions.
 
 ## Transaction boundaries
 
@@ -35,23 +39,32 @@ The current implementation facts above describe the implementation at this miles
 
 The authentication lookup uses a separate short-lived SQLAlchemy session. It returns an immutable principal and closes before downstream route handling; otherwise SQLAlchemy autobegin can cause an active transaction before `BEGIN IMMEDIATE` in a later protected business route.
 
-Each sale, return, completed cancellation, or correction is one atomic transaction covering its immutable business records and all associated balance/movement changes. A failed operation rolls back the complete unit. Reorder/dashboard queries use one consistent read snapshot and one UTC `as_of` per calculation.
+Currently, sale creation and its inventory deduction/movements share a transaction. Manual inventory changes use the inventory write transaction, which serializes SQLite writers and commits the balance and movement together. Returns, cancellation, and correction transaction flows are future work. Reorder/dashboard snapshot behavior is also planned; no such frontend or backend workflow is claimed here.
 
 ## Authorization boundary
 
-Roles are exactly `owner` and `staff`; owner is installation administrator. All inventory changes, product administration, sale creation, tracking activation, staff management, and purchase decisions are owner-only. Staff reads inventory, movement history, sales detail, reorder results, dashboard, and approved reports. `/health` remains public. See [Authentication](AUTHENTICATION.md) and [API specification](API_SPECIFICATION.md).
+Roles are exactly `owner` and `staff`; owner is installation administrator. In the implemented product and inventory routes, both roles can read products, balances, and movement history; product mutations and manual stock operations are owner-only. Sale creation and staff lifecycle changes are also owner-only. Frontend role guards improve navigation and usability; backend dependencies enforce authorization. `/health` remains public. Tracking, reorder, dashboard, purchasing, and report permissions apply when those planned routes are implemented. See [Authentication](AUTHENTICATION.md) and [API specification](API_SPECIFICATION.md).
 
-Implemented routes enforce owner-only inventory and product mutations, owner-only sale creation, and authenticated owner/staff reads for products, inventory, and sales. Product unit changes are rejected after any balance row, including zero quantity, or any movement exists. The service check and SQLite trigger allow same-unit and unrelated-field updates while rejecting a combined prohibited change with HTTP 409. New sales reject inactive products while historical sales remain available. New sales/generated ISSUE and manual RECEIVE/ISSUE/ADJUSTMENT movements persist the authenticated owner actor. A service guard and the 0008 SQLite insert trigger require attribution for new movements while preserving legacy NULL values. Supplied sale timestamps are timezone-aware and normalized to UTC; backdating is allowed, omitted values use server UTC, exactly five minutes ahead is accepted, and greater future timestamps return HTTP 422. Sale creation and inventory deduction occur in the create request; StockWise does not queue future sales, execute them in the background, or defer inventory deductions. Approved physical-count fields/reason codes remain outstanding. Sale idempotency is implemented through actor-scoped keys and canonical fingerprints.
+Implemented routes enforce owner-only product/inventory mutations and sale creation, with authenticated owner/staff reads for products, inventory, and sales. Product unit changes are rejected after any balance row, including zero quantity, or any movement exists. The service check and SQLite trigger allow same-unit and unrelated-field updates while rejecting a combined prohibited change with HTTP 409. New sales reject inactive products while historical sales remain available. New sales/generated ISSUE and manual RECEIVE/ISSUE/ADJUSTMENT movements persist the authenticated owner actor. A service guard and the 0008 SQLite insert trigger require attribution for new movements while preserving legacy NULL values. Supplied sale timestamps are timezone-aware and normalized to UTC; backdating is allowed, omitted values use server UTC, exactly five minutes ahead is accepted, and greater future timestamps return HTTP 422. Sale creation and inventory deduction occur in the create request; StockWise does not queue future sales, execute them in the background, or defer inventory deductions. Approved physical-count fields/reason codes remain outstanding. Sale idempotency is implemented through actor-scoped keys and canonical fingerprints; manual stock-operation POSTs do not have backend idempotency keys.
 
-## Data flow
+The frontend routes are protected by the existing authentication context. Both roles may open the inventory catalogue and product details; owner-only routes/actions provide product administration and stock operations. This is a presentation boundary only; direct API access remains subject to backend authentication and authorization.
 
-1. Auth dependency validates the cookie using its own short-lived DB session and produces an immutable principal.
-2. A role dependency authorizes the route.
-3. The route validates the request and invokes a domain service. Client actor IDs are never trusted. Sale creation and manual inventory mutations pass the authenticated principal to services, which persist the owner on each new sale or movement. The database trigger independently rejects unattributed movement inserts.
-4. Mutating inventory/sales services acquire the write transaction before business reads and commit all related records together.
-5. Read-only reorder service calculates results from a consistent snapshot.
-6. Optional AI receives only those validated results and explains them; deterministic values remain authoritative.
-7. Purchasing approval checks the captured snapshot against current relevant values and blocks stale approval until refresh/revision.
+## Implemented request flows
+
+1. The authentication dependency validates the cookie using a short-lived database session and produces an immutable principal. The frontend restores session state using the credentialed authentication client and follows protected routes based on the returned role.
+2. A backend role dependency authorizes the route. The route validates its Pydantic request and calls the relevant product, inventory, or sales service.
+3. The browser API client sends product and inventory requests with credentials. It never supplies the movement actor ID; manual stock operations use the authenticated backend principal.
+4. Inventory and sales services use their transaction boundaries to commit related balance, movement, sale, and sale-item changes. The database trigger independently rejects unattributed movement inserts.
+
+## Planned request flows
+
+Reorder and dashboard calculations, AI explanations, and purchasing approval/snapshot refresh remain future work. Their approved requirements do not imply current routes or screens.
+
+## Uncertain stock-operation coordination
+
+Phase 5 classifies transport failures and unreadable/invalid successful stock-operation responses as uncertain. Phase 6 moves unresolved state above the route tree; Phase 7 persists legacy unresolved product IDs in tab-scoped `sessionStorage`. Phase 10 coordinates active and unresolved operations across tabs using origin-wide `localStorage` markers containing only product ID, unique operation ID, and status (`pending`, `uncertain`, or `confirmed`). A per-product Web Lock is acquired for the stock-operation submission and acquired separately for reconciliation; the persistent marker protects unresolved state between these phases. A separate short shared-state lock serializes marker map updates for different products. `storage` events notify other tabs, while every reservation/reconciliation rereads shared state under lock; event delivery alone does not provide exclusion.
+
+Confirmed and uncertain markers are removed only after both balance and movement-history reads succeed for the same operation ID. Definitive HTTP rejections release only their matching reservation. Timeout/server errors remain guarded. If Web Locks, storage, or storage-event monitoring is unavailable or fails, the UI fails closed. A tab crash releases its Web Lock but leaves the persisted marker; an owner must explicitly reconcile it. Markers do not expire. This protection is limited to the same origin and browser profile and is not backend idempotency. Manual inventory operations have no server idempotency key, so users must inspect reconciled state before deciding whether to submit again. No real-browser cross-tab verification is claimed by this architecture record.
 
 ## Deployment assumptions
 

@@ -92,4 +92,85 @@ describe('authApi', () => {
     expect(expired).toHaveBeenCalledTimes(1)
     window.removeEventListener(SESSION_EXPIRED_EVENT, expired)
   })
+
+  it('turns FastAPI validation issue arrays into actionable field details', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: false,
+      status: 422,
+      text: async () => JSON.stringify({ detail: [
+        { loc: ['body', 'selling_price'], msg: 'Input should be greater than or equal to 0' },
+        { loc: ['body', 'sku'], msg: 'Field required' },
+      ] }),
+    }))
+    await expect(apiRequest('/products', { method: 'POST', body: {} })).rejects.toMatchObject({
+      status: 422,
+      detail: 'selling_price: Input should be greater than or equal to 0 sku: Field required',
+    })
+  })
+
+  it('classifies a stock POST response-body read failure as uncertain and preserves status', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: true,
+      status: 201,
+      text: () => Promise.reject(new TypeError('stream interrupted')),
+    }))
+
+    await expect(apiRequest('/inventory/receive', {
+      method: 'POST', body: { product_id: 5, quantity: '1.000' }, uncertainOnFailure: true,
+    })).rejects.toMatchObject({ status: 201, kind: 'uncertain' })
+  })
+
+  it('classifies empty or unreadable successful stock POST bodies as uncertain', async () => {
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce({ ok: true, status: 200, text: async () => '' })
+      .mockResolvedValueOnce({ ok: true, status: 200, text: async () => '{bad json' }))
+
+    for (let index = 0; index < 2; index += 1) {
+      await expect(apiRequest('/inventory/adjustments', {
+        method: 'POST', body: { product_id: 5, target_quantity: '1.000', reason: 'count' }, uncertainOnFailure: true,
+      })).rejects.toMatchObject({ status: 200, kind: 'uncertain' })
+    }
+  })
+
+  it('wraps an unrelated response-body read failure without changing it to uncertain', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      text: () => Promise.reject(new TypeError('stream interrupted')),
+    }))
+
+    await expect(apiRequest('/products')).rejects.toMatchObject({ status: 200, kind: 'network' })
+  })
+
+  it('classifies stock POST network failures as uncertain without retrying', async () => {
+    const request = vi.fn().mockRejectedValue(new TypeError('offline'))
+    vi.stubGlobal('fetch', request)
+
+    await expect(apiRequest('/inventory/issue', {
+      method: 'POST', body: { product_id: 5, quantity: '1.000' }, uncertainOnFailure: true,
+    })).rejects.toMatchObject({ status: null, kind: 'uncertain' })
+    expect(request).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps HTTP conflicts distinct from uncertain network outcomes', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: false,
+      status: 409,
+      text: async () => '{"detail":"Inventory is being updated or the requested stock is unavailable."}',
+    }))
+
+    await expect(apiRequest('/inventory/issue', {
+      method: 'POST', body: { product_id: 5, quantity: '1.000' }, uncertainOnFailure: true,
+    })).rejects.toMatchObject({ status: 409, kind: 'http' })
+  })
+
+  it('preserves ordinary GET and product POST error classification', async () => {
+    vi.stubGlobal('fetch', vi.fn()
+      .mockRejectedValueOnce(new TypeError('offline'))
+      .mockRejectedValueOnce(new TypeError('offline')))
+
+    await expect(apiRequest('/products')).rejects.toMatchObject({ status: null, kind: 'network' })
+    await expect(apiRequest('/products', { method: 'POST', body: {} }))
+      .rejects.toMatchObject({ status: null, kind: 'network' })
+  })
 })
