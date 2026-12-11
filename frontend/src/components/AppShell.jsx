@@ -52,6 +52,7 @@ export default function AppShell() {
           </NavLink>
           <NavLink to={roleLink.to}>{roleLink.label}</NavLink>
           <NavLink to="/app/inventory">Inventory</NavLink>
+          <NavLink to="/app/sales">Sales</NavLink>
         </nav>
         <main className="app-content">
           {logoutError && (

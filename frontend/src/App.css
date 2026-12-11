@@ -791,3 +791,261 @@
     padding: 20px 14px;
   }
 }
+
+.sales-page,
+.sale-create-page {
+  display: grid;
+  gap: 20px;
+}
+
+.sales-heading {
+  display: flex;
+  align-items: end;
+  justify-content: space-between;
+  gap: 18px;
+}
+
+.sales-heading h1 {
+  margin: 5px 0 8px;
+  color: #173c2b;
+  font-size: clamp(25px, 4vw, 34px);
+  letter-spacing: -0.04em;
+}
+
+.sales-heading p:not(.eyebrow) {
+  margin: 0;
+  color: #68786e;
+  line-height: 1.5;
+}
+
+.sales-heading .primary-button,
+.sale-create-page .primary-button,
+.sale-create-page .secondary-button,
+.sale-recovery .primary-button,
+.sale-recovery .secondary-button {
+  padding: 0 16px;
+}
+
+.sale-recovery {
+  display: grid;
+  gap: 12px;
+  padding: 18px;
+  border: 1px solid #e6c982;
+  border-radius: 12px;
+  background: #fffaf0;
+  color: #5c481d;
+}
+
+.sale-recovery.notice-error {
+  border-color: #f0c9c4;
+  background: #fff5f3;
+  color: #8c2e24;
+}
+
+.sale-recovery h2,
+.sale-recovery p {
+  margin: 0;
+}
+
+.sale-recovery h2 {
+  font-size: 17px;
+}
+
+.sale-recovery ul {
+  display: grid;
+  gap: 5px;
+  margin: 0;
+  padding-left: 22px;
+}
+
+.sale-recovery-confirm {
+  display: grid;
+  justify-items: start;
+  gap: 12px;
+  padding-top: 10px;
+}
+
+.sale-recovery-confirm label {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  line-height: 1.45;
+}
+
+.sales-table td:last-child a {
+  color: #276447;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.sale-summary {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+  margin: 0;
+  padding: 20px;
+  border: 1px solid #e0e9e3;
+  border-radius: 14px;
+  background: #fff;
+}
+
+.sale-summary > div {
+  min-width: 0;
+}
+
+.sale-summary dt {
+  margin-bottom: 6px;
+  color: #748278;
+  font-size: 11px;
+  font-weight: 750;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.sale-summary dd {
+  margin: 0;
+  color: #263b2e;
+  overflow-wrap: anywhere;
+}
+
+.sale-form {
+  display: grid;
+  gap: 18px;
+}
+
+.sale-lines {
+  display: grid;
+  gap: 14px;
+}
+
+.sale-line {
+  min-width: 0;
+  margin: 0;
+  padding: 18px;
+  border: 1px solid #e0e9e3;
+  border-radius: 12px;
+  background: #fff;
+}
+
+.sale-line legend {
+  padding: 0 7px;
+  color: #173c2b;
+  font-weight: 700;
+}
+
+.sale-line-grid {
+  display: grid;
+  grid-template-columns: minmax(220px, 1.5fr) repeat(2, minmax(160px, 1fr));
+  gap: 14px;
+}
+
+.sale-line select,
+.sale-line input,
+.sale-reference-field input {
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  padding: 9px 11px;
+  border: 1px solid #b9c3d1;
+  border-radius: 8px;
+  background: #fff;
+  color: #1b2b21;
+  font: inherit;
+}
+
+.sale-line :focus-visible,
+.sale-reference-field :focus-visible,
+.sale-recovery :focus-visible {
+  outline: 3px solid #176b52;
+  outline-offset: 2px;
+}
+
+.sale-line [aria-invalid="true"],
+.sale-reference-field [aria-invalid="true"] {
+  border-color: #8c2e24;
+}
+
+.sale-field-help {
+  color: #68786e;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.sale-remove-line {
+  margin-top: 12px;
+}
+
+.sale-reference-field {
+  max-width: 560px;
+}
+
+.sale-form .operation-review {
+  display: grid;
+  gap: 12px;
+}
+
+.sale-form .operation-review h2,
+.sale-form .operation-review p {
+  margin: 0;
+}
+
+.sale-form .operation-review ul {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding-left: 22px;
+}
+
+.sale-form .primary-button,
+.sale-form .secondary-button,
+.sale-create-page .catalogue-empty .secondary-button {
+  padding: 0 16px;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  clip-path: inset(50%);
+}
+
+@media (max-width: 760px) {
+  .sale-line-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .sale-line-grid > .form-field:first-child {
+    grid-column: 1 / -1;
+  }
+
+  .sale-summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 560px) {
+  .sales-heading {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .sales-heading > .primary-button {
+    align-self: flex-start;
+  }
+
+  .sale-line-grid,
+  .sale-summary {
+    grid-template-columns: 1fr;
+  }
+
+  .sale-line-grid > .form-field:first-child {
+    grid-column: auto;
+  }
+
+  .sale-recovery .button-link {
+    width: 100%;
+  }
+}

@@ -90,3 +90,10 @@ Replaced obsolete root README claims that the frontend was a starter with a fact
 ## 2026-12-08 follow-up: Phase 10 cross-tab safety
 
 Updated `frontend/README.md` to describe Web Locks-backed cross-tab stock-operation reservations, `localStorage` marker contents, storage-event updates, legacy session guard migration, required secure context, fail-closed behavior, and explicit recovery for a marker left after tab crash/closure. Added Phase 10 understand/plan/build/test records, a dated review, and B-018/R-012/T-020/D-020 evidence-register entries without replacing Phase 1–9 records. No root README, `docs/ARCHITECTURE.md`, or `docs/TESTING_STRATEGY.md` change; no release status change.
+## 2026-12-10 follow-up: Frontend MVP Milestone 3 sales workflow
+
+Updated the root and frontend READMEs, API specification, business rules, architecture, MVP plan, and testing strategy to describe the implemented sales frontend and its boundaries. Build and Test records cover sales history/details for both roles, owner-only entry, active-product selection, explicit actual prices, server timestamps/totals, and durable explicit same-key recovery. T-022 records 183 passing frontend tests, clean lint, an isolated 69-module production build, and a local preview HTTP 200. No historical T-020/T-021 results were overwritten. No live backend/browser E2E, database, migration, dependency, staging, commit, push, or release activity occurred.
+
+## 2026-12-11 follow-up: Sales documentation and evidence reconciliation
+
+Corrected the frontend README to state that the Web Lock is acquired before the pending marker is persisted and the sale request is submitted; contention does not write the marker or send a POST, and unavailable Web Locks fail closed. T-026 records the post-correction working-tree verification: 194 frontend tests across six files, lint passed, and the production build passed. This is documentation maintenance, not a backend or database change; it makes no staging, commit, push, or release claim.

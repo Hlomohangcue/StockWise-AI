@@ -226,3 +226,80 @@ The following are the latest reported results across reconciliation arithmetic v
 | T-021g | 2026-12-10 | repository: `git diff --cached --check` | Exit 0. | Cached staged-set whitespace check. |
 
 These results do not establish live-browser end-to-end behavior, real-browser multi-tab behavior, backend end-to-end behavior, or database/migration verification. No application database was accessed for these frontend checks. The accepted crash-window race remains: another tab may reconcile and clear a marker before an in-flight original POST commits, so manual stock operations are not guaranteed exactly-once. No automatic POST retry was added.
+
+## 2026-12-10 Frontend MVP Milestone 3, sales workflow verification
+
+Frontend tests use Vitest/jsdom with mocked sales, inventory, and authentication APIs. They cover owner/staff access, exact request bodies and idempotency header, sale-page pagination/response validation, explicit review and confirmation, validation focus, durable uncertain-state restoration across app remount, explicit same-key replay, and local marker retention when cleanup fails. These checks do not exercise a live backend or database.
+
+| Run ID | Date | Command/environment | Result | Captured log/source | Status |
+|---|---|---|---|---|---|
+| T-022a | 2026-12-10 | `frontend`: `npm.cmd test -- --configLoader runner` | Exit 0; 183 passed across 6 test files. | Vitest output observed during this implementation; source tests in `App.test.jsx`, `api/sales.test.js`, and `components/salesSubmissionCoordination.test.js` | VERIFIED |
+| T-022b | 2026-12-10 | `frontend`: `npm.cmd run lint` | Exit 0; no Oxlint diagnostics. | Oxlint output observed after lint corrections | VERIFIED |
+| T-022c | 2026-12-10 | `frontend`: `npm.cmd run build -- --configLoader runner --outDir <isolated session directory>` | Exit 0; 69 modules transformed and production bundles emitted. | Vite output observed; isolated output directories were removed after verification | VERIFIED |
+| T-022d | 2026-12-10 | `frontend`: Vite production preview and `curl.exe` GET of `/` | HTTP 200. | Local preview output/probe observed; preview process stopped after the check | VERIFIED |
+
+An intermediate focused run exposed a recovery-marker serialization defect: parsed payload data was being included as an extra stored field when changing marker status. The write path was corrected to persist only the validated record fields and regression coverage was added. A later full-suite attempt exposed a missing sale-line index in the rendered item legend; that was corrected. The final T-022a run passed all 183 tests. No browser-recorded E2E, live backend/API validation, database access, migration, dependency installation, staging, commit, or push was performed. The accepted stock-operation crash-window limitation remains unchanged; no exactly-once guarantee or automatic POST retry was introduced.
+
+## 2026-12-10 post-review frontend verification
+
+| Run ID | Date | Command/environment | Result | Scope and evidence |
+|---|---|---|---|---|
+| T-023a | 2026-12-10 | `frontend`: `npm test` | Exit 0; 185 passed across 6 test files. | Full frontend Vitest suite after final review fixes. |
+| T-023b | 2026-12-10 | `frontend`: `npm run lint` | Exit 0; no Oxlint diagnostics. | Full frontend lint. |
+| T-023c | 2026-12-10 | `frontend`: `npm run build` | Exit 0; 69 modules transformed and production bundles emitted. | Production build using existing installed dependencies. |
+| T-023d | 2026-12-10 | Local Vite dev server; GET `http://127.0.0.1:4179/` | HTTP 200. | Server was stopped after the probe. |
+
+These are frontend-only checks. No browser-recorded E2E, live backend/API validation, database access, migration, dependency installation, staging, commit, or push was performed. The accepted stock-operation crash-window limitation remains unchanged; no exactly-once guarantee or automatic POST retry was introduced.
+
+## 2026-12-10 final frontend verification
+
+| Run ID | Date | Command/environment | Result | Scope and evidence |
+|---|---|---|---|---|
+| T-024a | 2026-12-10 | `frontend`: `npm test` | Exit 0; 186 passed across 6 test files. | Full frontend Vitest suite after conflict-recovery lock handling and regression coverage. |
+| T-024b | 2026-12-10 | `frontend`: `npm run lint` | Exit 0; no Oxlint diagnostics. | Full frontend lint. |
+| T-024c | 2026-12-10 | `frontend`: `npm run build` | Exit 0; 69 modules transformed and production bundles emitted. | Production build using existing installed dependencies. |
+
+These are frontend-only checks. No browser-recorded E2E, live backend/API validation, database access, migration, dependency installation, staging, commit, or push was performed. The accepted stock-operation crash-window limitation remains unchanged; no exactly-once guarantee or automatic POST retry was introduced.
+
+## 2026-12-11 frontend working-tree verification before replay-authorization correction
+
+The following results are from the authorized working-tree verification before the replay-authorization correction and its regression tests were added. They are not staged-index verification and do not verify the correction recorded after these runs. The exact focused selector text and raw execution logs were not retained.
+
+| Run ID | Date | Command/environment | Result | Scope and evidence |
+|---|---|---|---|---|
+| T-025a | 2026-12-11 | `frontend`: focused Vitest run for `src/api/sales.test.js` | 7 passed. | Sales API tests. |
+| T-025b | 2026-12-11 | `frontend`: focused Vitest run in `src/App.test.jsx` using the former-owner/new-owner recovery test selector | 2 passed; 74 filtered. | Ownership-transfer recovery cases. |
+| T-025c | 2026-12-11 | `frontend`: full Vitest suite | 189 passed across 6 test files. | Full frontend suite. |
+| T-025d | 2026-12-11 | `frontend`: `npm run lint` | Exit 0; lint passed. | Full frontend lint. |
+| T-025e | 2026-12-11 | `frontend`: `npm run build` | Exit 0; production build passed. | Production build using existing installed dependencies. |
+
+These are working-tree results only; the staged index was empty. No post-correction tests, lint, or build were run, so the results above do not verify the HTTP 401/403 replay recovery change or its new regression tests. No live backend, browser E2E, database, or migration verification was performed. The accepted stock-operation crash-window limitation remains unchanged; no exactly-once guarantee or automatic POST retry was introduced.
+
+## 2026-12-11 post-correction frontend working-tree verification
+
+The following checks were run after the replay HTTP 401/403 correction. All five commands exited with code 0. They verify the working tree, not the staged index; the staged index was empty. Raw command logs are not archived.
+
+| Run ID | Date | Command/environment | Result | Scope and evidence |
+|---|---|---|---|---|
+| T-026a | 2026-12-11 | `frontend`: `npm.cmd test -- --configLoader runner src/components/salesSubmissionCoordination.test.js` | Exit 0; 9 passed in 1 file. | Focused sales recovery coordination tests. |
+| T-026b | 2026-12-11 | `frontend`: `npm.cmd test -- --configLoader runner src/App.test.jsx -t 'sale\|cannot replay or clear'` | Exit 0; 7 passed; 69 filtered by the selector. | Sales submission and recovery UI tests. |
+| T-026c | 2026-12-11 | `frontend`: `npm.cmd test -- --configLoader runner` | Exit 0; 194 passed across 6 files. | Complete frontend test suite. |
+| T-026d | 2026-12-11 | `frontend`: `npm.cmd run lint` | Exit 0; passed. | Frontend lint. |
+| T-026e | 2026-12-11 | `frontend`: `npm.cmd run build` | Exit 0; passed, 69 modules transformed. | Production build. |
+
+The focused regression tests confirm that replay HTTP 401 and 403 preserve the exact pending marker, idempotency key, and original payload; replay failure does not trigger an automatic retry or duplicate submission; explicit same-key replay still succeeds; and definitive rejection handling for new sales remains unchanged. The full suite ran without skipped tests. Frontend tests use mocked APIs; backend tests were not rerun and no application database was accessed.
+
+These results do not verify a staged index, and no commit or push was performed. The scoped working-tree whitespace check for the four evidence files passed; `git diff --cached --check` passed with an empty index. The full working-tree `git diff --check` still exits 2 because of pre-existing unrelated trailing whitespace in `CLAUDE.md:53`; the repository is not claimed to be whitespace-clean. The accepted stock-operation crash-window limitation remains unchanged, and no exactly-once guarantee is made.
+
+## 2026-12-11 final Sales milestone verification
+
+The following checks are recorded separately from T-026. T-027a is the focused run after adding the busy-lock regression and was completed against the working tree before release staging. T-027b–d were run from `frontend` against the final working tree after the 27 approved Sales paths had been staged. The candidate paths had no unstaged changes during those checks; these commands ran against working-tree files, not a separate staged-index checkout.
+
+| Run ID | Date | Command/environment | Result | Scope and evidence |
+|---|---|---|---|---|
+| T-027a | 2026-12-11 | `frontend`: `npm.cmd test -- --configLoader runner src/components/salesSubmissionCoordination.test.js` | Exit 0; 10 passed in 1 file. | Focused coordination suite including the new busy-lock regression; separate from the final full-suite count. |
+| T-027b | 2026-12-11 | `frontend`: `npm.cmd test -- --configLoader runner` | Exit 0; 195 passed across 6 test files. | Final full frontend suite with the 27 approved paths staged and no unstaged changes to those paths. |
+| T-027c | 2026-12-11 | `frontend`: `npm.cmd run lint` | Exit 0; passed. | Final frontend lint. |
+| T-027d | 2026-12-11 | `frontend`: `npm.cmd run build` | Exit 0; passed; 69 modules transformed. | Final production build. |
+
+No backend tests were run. No application database was accessed, and no migration or deployment was performed. The accepted stock-operation crash-window limitation remains; no exactly-once guarantee is claimed. The build output is ignored under `frontend/dist/`.

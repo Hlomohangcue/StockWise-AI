@@ -7,6 +7,8 @@ import { AuthProvider } from './auth/AuthProvider.jsx'
 import { useAuth } from './auth/useAuth.js'
 import { ApiError, authApi, SESSION_EXPIRED_EVENT } from './api/client.js'
 import { inventoryApi } from './api/inventory.js'
+import { salesApi } from './api/sales.js'
+import { PENDING_SALE_STORAGE_KEY } from './components/salesSubmissionCoordination.js'
 
 vi.mock('./api/client.js', () => {
   class MockApiError extends Error {
@@ -46,6 +48,15 @@ vi.mock('./api/inventory.js', () => ({
     receiveStock: vi.fn(),
     issueStock: vi.fn(),
     adjustStock: vi.fn(),
+  },
+}))
+
+vi.mock('./api/sales.js', () => ({
+  SALE_PAGE_SIZE: 20,
+  salesApi: {
+    listSales: vi.fn(),
+    getSale: vi.fn(),
+    createSale: vi.fn(),
   },
 }))
 
@@ -90,7 +101,7 @@ function createLockManager() {
       const gate = new Promise((resolve) => { release = resolve })
       const tail = previous.then(() => gate)
       queues.set(name, tail)
-      return previous.then(callback).finally(() => {
+      return previous.then(() => callback({ name })).finally(() => {
         release()
         if (queues.get(name) === tail) queues.delete(name)
       })
@@ -105,6 +116,53 @@ function identity(role = 'owner', mustChangePassword = false) {
     role,
     must_change_password: mustChangePassword,
   }
+}
+
+function saleFixture() {
+  return {
+    id: 21,
+    sold_at: '2026-12-10T10:30:00Z',
+    reference: 'POS-21',
+    total_amount: '25.00',
+    created_at: '2026-12-10T10:30:00Z',
+    items: [{
+      id: 41,
+      product_id: 5,
+      product_sku: 'SKU-5',
+      product_name: 'Tea',
+      quantity: '2.500',
+      unit_price: '10.00',
+      line_total: '25.00',
+      stock_movement_id: 61,
+    }],
+  }
+}
+
+function salesPageFixture(items = []) {
+  return {
+    items,
+    total: items.length,
+    page: 1,
+    page_size: 20,
+    total_pages: items.length ? 1 : 0,
+    has_next: false,
+    has_previous: false,
+  }
+}
+
+function savePendingSale(ownerUserId, status = 'conflict') {
+  const marker = {
+    version: 1,
+    ownerUserId,
+    idempotencyKey: 'sale-owner-transfer-recovery-key',
+    payloadJson: JSON.stringify({
+      items: [{ product_id: 5, quantity: '1.000', unit_price: '2.50' }],
+    }),
+    status,
+  }
+  const serialized = JSON.stringify(marker)
+  localStorage.setItem(PENDING_SALE_STORAGE_KEY, serialized)
+  return serialized
 }
 
 async function markTeaUnresolved(user) {
@@ -209,6 +267,9 @@ beforeEach(() => {
   inventoryApi.adjustStock.mockResolvedValue({
     balance: { quantity_on_hand: '0.000', unit: 'kg' }, movement: null,
   })
+  salesApi.listSales.mockResolvedValue(salesPageFixture())
+  salesApi.getSale.mockResolvedValue(saleFixture())
+  salesApi.createSale.mockResolvedValue(saleFixture())
 })
 
 describe('StockWise authentication and access control', () => {
@@ -1433,5 +1494,196 @@ describe('StockWise authentication and access control', () => {
       await screen.findByText('Your session has expired. Please sign in again.'),
     ).not.toBeNull()
     expect(screen.getByRole('heading', { name: 'Welcome back' })).not.toBeNull()
+  })
+
+  it('allows staff to read sales history but blocks the owner-only creation route', async () => {
+    authApi.me.mockResolvedValue(identity('staff'))
+    salesApi.listSales.mockResolvedValue(salesPageFixture([saleFixture()]))
+    renderApp('/app/sales')
+
+    expect(await screen.findByRole('heading', { name: 'Sales history' })).not.toBeNull()
+    expect(await screen.findByText('LSL 25.00')).not.toBeNull()
+    expect(screen.getByRole('link', { name: 'View details' })).not.toBeNull()
+    expect(screen.queryByRole('link', { name: 'Record a sale' })).toBeNull()
+    expect(salesApi.listSales).toHaveBeenCalledWith({
+      page: 1,
+      page_size: 20,
+      signal: expect.any(AbortSignal),
+    })
+
+    cleanup()
+    renderApp('/app/sales/new')
+    expect(await screen.findByRole('heading', { name: 'Welcome to StockWise' })).not.toBeNull()
+    expect(salesApi.createSale).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['former owner now staff', { ...identity('staff'), user_id: 1 }],
+    ['new owner', { ...identity('owner'), user_id: 3 }],
+  ])('%s cannot replay or clear a sale bound to the previous owner', async (_label, currentUser) => {
+    authApi.me.mockResolvedValue(currentUser)
+    const savedMarker = savePendingSale(1)
+    renderApp('/app/sales')
+
+    expect(await screen.findByRole('heading', {
+      name: 'Sale recovery requires the original owner',
+    })).not.toBeNull()
+    expect(screen.getByText(/cannot replay, clear, or take over this request/i)).not.toBeNull()
+    expect(screen.queryByRole('button', { name: 'Replay this exact sale' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Clear local recovery block' })).toBeNull()
+    expect(salesApi.createSale).not.toHaveBeenCalled()
+    expect(localStorage.getItem(PENDING_SALE_STORAGE_KEY)).toBe(savedMarker)
+  })
+
+  it('requires an owner review and confirmation and sends only the actual sale payload', async () => {
+    const user = userEvent.setup()
+    authApi.me.mockResolvedValue(identity('owner'))
+    inventoryApi.listProducts.mockResolvedValue({
+      items: [{
+        id: 5, sku: 'SKU-5', name: 'Tea', unit: 'kg', is_active: true,
+        selling_price: '19.99',
+      }],
+      total: 1, page: 1, page_size: 100, total_pages: 1,
+      has_next: false, has_previous: false,
+    })
+    renderApp('/app/sales/new')
+
+    await user.selectOptions(await screen.findByLabelText('Active product'), '5')
+    await user.type(screen.getByLabelText('Quantity'), '2.500')
+    await user.type(screen.getByLabelText('Actual unit price (LSL)'), '10.00')
+    await user.type(screen.getByLabelText('Reference (optional)'), 'Counter sale')
+    await user.click(screen.getByRole('button', { name: 'Review sale' }))
+    expect(await screen.findByRole('heading', { name: 'Review sale' })).not.toBeNull()
+    expect(salesApi.createSale).not.toHaveBeenCalled()
+
+    await user.click(screen.getByRole('button', { name: 'Confirm and record sale' }))
+    await waitFor(() => expect(salesApi.createSale).toHaveBeenCalledTimes(1))
+    const [payload, idempotencyKey] = salesApi.createSale.mock.calls[0]
+    expect(payload).toEqual({
+      items: [{ product_id: 5, quantity: '2.500', unit_price: '10.00' }],
+      reference: 'Counter sale',
+    })
+    expect(payload).not.toHaveProperty('sold_at')
+    expect(payload).not.toHaveProperty('actor_id')
+    expect(idempotencyKey).toMatch(/^[A-Za-z0-9_-]{16,128}$/)
+    expect(await screen.findByRole('heading', { name: 'Sale details' })).not.toBeNull()
+  })
+
+  it('associates sale validation errors with fields and focuses the first invalid field', async () => {
+    const user = userEvent.setup()
+    authApi.me.mockResolvedValue(identity('owner'))
+    inventoryApi.listProducts.mockResolvedValue({
+      items: [{
+        id: 5, sku: 'SKU-5', name: 'Tea', unit: 'kg', is_active: true,
+        selling_price: '19.99',
+      }],
+      total: 1, page: 1, page_size: 100, total_pages: 1,
+      has_next: false, has_previous: false,
+    })
+    renderApp('/app/sales/new')
+
+    await screen.findByLabelText('Active product')
+    await user.click(screen.getByRole('button', { name: 'Review sale' }))
+    const product = screen.getByLabelText('Active product')
+    expect(product.getAttribute('aria-invalid')).toBe('true')
+    expect(product.getAttribute('aria-describedby')).toBe('sale-product-1-error')
+    expect(document.activeElement).toBe(product)
+    expect(salesApi.createSale).not.toHaveBeenCalled()
+  })
+
+  it('rejects a lone decimal point as an actual unit price', async () => {
+    const user = userEvent.setup()
+    authApi.me.mockResolvedValue(identity('owner'))
+    inventoryApi.listProducts.mockResolvedValue({
+      items: [{
+        id: 5, sku: 'SKU-5', name: 'Tea', unit: 'kg', is_active: true,
+        selling_price: '19.99',
+      }],
+      total: 1, page: 1, page_size: 100, total_pages: 1,
+      has_next: false, has_previous: false,
+    })
+    renderApp('/app/sales/new')
+
+    await user.selectOptions(await screen.findByLabelText('Active product'), '5')
+    await user.type(screen.getByLabelText('Quantity'), '1')
+    await user.type(screen.getByLabelText('Actual unit price (LSL)'), '.')
+    await user.click(screen.getByRole('button', { name: 'Review sale' }))
+    expect(await screen.findByText(/Actual unit price must be a decimal value/)).not.toBeNull()
+    expect(salesApi.createSale).not.toHaveBeenCalled()
+  })
+
+  it('paginates sales history from backend page metadata', async () => {
+    const user = userEvent.setup()
+    const firstPageItems = Array.from({ length: 20 }, (_, index) => ({
+      ...saleFixture(),
+      id: index + 1,
+    }))
+    const secondPageItem = { ...saleFixture(), id: 21 }
+    salesApi.listSales
+      .mockResolvedValueOnce({
+        items: firstPageItems,
+        total: 21,
+        page: 1,
+        page_size: 20,
+        total_pages: 2,
+        has_next: true,
+        has_previous: false,
+      })
+      .mockResolvedValueOnce({
+        items: [secondPageItem],
+        total: 21,
+        page: 2,
+        page_size: 20,
+        total_pages: 2,
+        has_next: false,
+        has_previous: true,
+      })
+    authApi.me.mockResolvedValue(identity('staff'))
+    renderApp('/app/sales')
+
+    expect(await screen.findByText(/Page 1 of 2/)).not.toBeNull()
+    await user.click(screen.getByRole('button', { name: 'Next' }))
+    expect(await screen.findByText(/Page 2 of 2/)).not.toBeNull()
+    expect(screen.getByText('#21')).not.toBeNull()
+    expect(salesApi.listSales).toHaveBeenLastCalledWith({
+      page: 2,
+      page_size: 20,
+      signal: expect.any(AbortSignal),
+    })
+  })
+
+  it('persists uncertain sales across remount and replays only the exact request on owner action', async () => {
+    const user = userEvent.setup()
+    authApi.me.mockResolvedValue(identity('owner'))
+    inventoryApi.listProducts.mockResolvedValue({
+      items: [{
+        id: 5, sku: 'SKU-5', name: 'Tea', unit: 'kg', is_active: true,
+        selling_price: '19.99',
+      }],
+      total: 1, page: 1, page_size: 100, total_pages: 1,
+      has_next: false, has_previous: false,
+    })
+    salesApi.createSale
+      .mockRejectedValueOnce(new ApiError(null, 'Connection failed.', 'network'))
+      .mockResolvedValueOnce(saleFixture())
+    renderApp('/app/sales/new')
+
+    await user.selectOptions(await screen.findByLabelText('Active product'), '5')
+    await user.type(screen.getByLabelText('Quantity'), '1.000')
+    await user.type(screen.getByLabelText('Actual unit price (LSL)'), '10.00')
+    await user.click(screen.getByRole('button', { name: 'Review sale' }))
+    await user.click(screen.getByRole('button', { name: 'Confirm and record sale' }))
+    expect(await screen.findByRole('heading', { name: 'Sale submission needs confirmation' })).not.toBeNull()
+    expect(salesApi.createSale).toHaveBeenCalledTimes(1)
+    const firstRequest = salesApi.createSale.mock.calls[0]
+
+    cleanup()
+    renderApp('/app/sales')
+    expect(await screen.findByRole('heading', { name: 'Sale submission needs confirmation' })).not.toBeNull()
+    expect(salesApi.createSale).toHaveBeenCalledTimes(1)
+    await user.click(screen.getByRole('button', { name: 'Replay this exact sale' }))
+    expect(await screen.findByRole('heading', { name: 'Sale details' })).not.toBeNull()
+    expect(salesApi.createSale).toHaveBeenCalledTimes(2)
+    expect(salesApi.createSale.mock.calls[1]).toEqual(firstRequest)
   })
 })

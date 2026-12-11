@@ -2,7 +2,7 @@
 
 **Initial evidence capture/review date:** 2026-11-30.
 
-**Latest update/reconciliation date:** 2026-12-10.
+**Latest update/reconciliation date:** 2026-12-11.
 
 The original review date is preserved as historical context; the latest date refers only to the evidence reconciliation, not to every underlying artifact.
 
@@ -189,3 +189,25 @@ The table above is preserved as the initial evidence-pack snapshot. Later milest
 | Evidence ID | Stage | Description | Source | Date | Verification status | Notes |
 |---|---|---|---|---|---|---|
 | T-021 | Test | Latest reported reconciliation, App fixture, and frontend verification results | `04-test/test-results.md` (T-021a–g) | 2026-12-10 | PARTIALLY VERIFIED | Previously reported: 75 focused tests; 167 across four frontend files; lint, isolated build (60 modules), and relevant diff checks passed. Not rerun for this remediation; these results do not establish that the current staged snapshot passed or verify browser, backend E2E, migration execution, or database behavior. |
+## 2026-12-10 frontend sales milestone
+
+| Evidence ID | Stage | Description | Source | Date | Verification status | Notes |
+|---|---|---|---|---|---|---|
+| B-019 | Build | Frontend MVP Milestone 3: owner sale entry, shared history/details, and durable explicit same-key recovery | `frontend/src/api/sales.js`; `frontend/src/components/SalesSubmissionProvider.jsx`; `frontend/src/components/salesSubmissionCoordination.js`; `frontend/src/pages/SalesPage.jsx`, `SaleDetailsPage.jsx`, and `SaleCreatePage.jsx`; `App.jsx`; `AppShell.jsx` | 2026-12-10 | VERIFIED | Frontend-only implementation. Backend-derived actor, timestamp, and totals are preserved; no automatic POST retries or exactly-once claim. Work remains unstaged/uncommitted; no release is claimed. |
+| T-022 | Test | Frontend sales workflow verification | `04-test/test-results.md` (T-022a–d) | 2026-12-10 | VERIFIED | 183 frontend tests passed across 6 files; lint passed; isolated production build passed (69 modules); local production preview root returned HTTP 200. No live backend, browser E2E, database, or migration verification. |
+| D-021 | Document | Reconcile sales frontend scope, API contract, recovery boundaries, and test evidence | Root/frontend READMEs; `docs/API_SPECIFICATION.md`, `BUSINESS_RULES.md`, `ARCHITECTURE.md`, `MVP_IMPLEMENTATION_PLAN.md`, `TESTING_STRATEGY.md`; this evidence pack | 2026-12-10 | VERIFIED | Historical T-020/T-021 records preserved. Documentation does not claim release, live-browser validation, or exactly-once behavior. |
+| T-023 | Test | Post-review frontend verification | `04-test/test-results.md` (T-023a–d) | 2026-12-10 | VERIFIED | 185 frontend tests passed across 6 files; lint and production build passed (69 modules); local Vite root returned HTTP 200. No live backend, browser E2E, database, or migration verification. |
+| T-024 | Test | Final frontend verification after conflict-recovery correction | `04-test/test-results.md` (T-024a–c) | 2026-12-10 | VERIFIED | 186 frontend tests passed across 6 files; lint and production build passed (69 modules). No live backend, browser E2E, database, or migration verification. |
+
+## 2026-12-11 frontend verification and recovery correction
+
+| Evidence ID | Stage | Description | Source | Date | Verification status | Notes |
+|---|---|---|---|---|---|---|
+| T-025 | Test | Frontend working-tree verification before the replay-authorization correction | `04-test/test-results.md` (T-025a–e) | 2026-12-11 | VERIFIED | Records 7 focused sales API tests, 2 focused former-owner/new-owner recovery tests (74 filtered), 189 frontend tests across 6 files, lint success, and production build success. This is working-tree, not staged-index, verification; it predates the HTTP 401/403 replay correction and its regression tests. No post-correction validation is claimed. |
+
+## 2026-12-11 post-correction frontend verification
+
+| Evidence ID | Stage | Description | Source | Date | Verification status | Notes |
+|---|---|---|---|---|---|---|
+| T-026 | Test | Post-correction frontend working-tree verification | `04-test/test-results.md` (T-026a–e) | 2026-12-11 | VERIFIED | After the replay HTTP 401/403 correction: 9 focused coordination tests, 7 selected App tests (69 filtered), 194 frontend tests across 6 files, lint passed, and production build passed (69 modules). Working-tree verification only; staged index empty. Backend tests were not rerun; no application database, commit, or push. Scoped evidence whitespace check passed; full working-tree whitespace check retains the unrelated `CLAUDE.md:53` issue. |
+| T-027 | Test | Final Sales milestone frontend verification, including busy-lock regression | `04-test/test-results.md` (T-027a–d) | 2026-12-11 | VERIFIED | Separate focused coordination run: 10 passed. Final full suite: 195 passed across 6 files; lint passed; production build passed (69 modules). Full checks ran against the working tree with exactly the 27 approved candidate paths staged and no unstaged changes to those paths; no separate staged-index checkout was used. No backend tests, database access, migration, or deployment. No exactly-once claim. |

@@ -9,6 +9,10 @@ import InventoryPage from './pages/InventoryPage.jsx'
 import ProductDetailsPage from './pages/ProductDetailsPage.jsx'
 import ProductFormPage from './pages/ProductFormPage.jsx'
 import { UncertainStockOperationProvider } from './components/UncertainStockOperationProvider.jsx'
+import { SalesSubmissionProvider } from './components/SalesSubmissionProvider.jsx'
+import SalesPage from './pages/SalesPage.jsx'
+import SaleDetailsPage from './pages/SaleDetailsPage.jsx'
+import SaleCreatePage from './pages/SaleCreatePage.jsx'
 
 function ProtectedRoute() {
   const auth = useAuth()
@@ -85,12 +89,15 @@ function App() {
         <Route path="/login" element={<LoginPage />} />
         <Route path="/password-change" element={<PasswordChangePage />} />
         <Route element={<ProtectedRoute />}>
-          <Route path="/app" element={<AppShell />}>
+          <Route path="/app" element={<SalesSubmissionProvider><AppShell /></SalesSubmissionProvider>}>
             <Route index element={<HomePage />} />
             <Route path="inventory" element={<InventoryPage />} />
             <Route path="inventory/products/new" element={<RequireRole role="owner"><ProductFormPage /></RequireRole>} />
             <Route path="inventory/products/:productId" element={<ProductDetailsRoute />} />
             <Route path="inventory/products/:productId/edit" element={<RequireRole role="owner"><ProductFormRoute /></RequireRole>} />
+            <Route path="sales" element={<SalesPage />} />
+            <Route path="sales/:saleId" element={<SaleDetailsPage />} />
+            <Route path="sales/new" element={<RequireRole role="owner"><SaleCreatePage /></RequireRole>} />
             <Route
               path="owner"
               element={

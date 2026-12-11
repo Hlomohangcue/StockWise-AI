@@ -13,6 +13,8 @@ The React/Vite application provides:
 - Product details and read-only, paginated movement history.
 - Owner-only product creation, editing, deactivation, and reactivation. Staff retain read-only product and inventory views.
 - Owner-only stock receiving, issuing, and target-balance adjustments. Operations require review and confirmation; the backend prevents issue operations from taking stock below zero.
+- Sales history is available to owners and staff; only owners can record multi-item sales with explicit actual unit prices and a review/confirmation step.
+- Uncertain sale submissions are saved locally with their original idempotency key and payload. The owner can explicitly replay that same request; the frontend does not automatically retry sale POSTs.
 - Field-level validation feedback, accessible error associations and focus, and general error summaries.
 - Cross-tab safeguards reduce duplicate stock-operation risk using origin-wide `localStorage` markers, a Web Lock per product, a shared-state lock, and storage events to notify other tabs. Required coordination and storage failures disable stock operations. Markers are limited to the same origin and browser profile; they do not coordinate across devices or separate profiles. Phase 7 tab-scoped `sessionStorage` guards are imported into shared state. Manual stock-operation APIs have no backend idempotency key, so these safeguards do not guarantee exactly-once execution. If a tab closes or crashes during an in-flight POST, its Web Lock is released while the pending marker remains. Another tab can reconcile and clear that marker after successful balance and movement-history reads, potentially before the original request commits; a duplicate operation could then become possible. This crash-window risk is accepted for the MVP. The UI does not automatically retry stock-changing requests.
 
@@ -22,7 +24,7 @@ The frontend does not provide product search or arbitrary sorting. It does not c
 
 The FastAPI backend provides product and inventory APIs, local authentication and staff lifecycle operations, and sales recording/history APIs. Product and inventory reads are available to authenticated owners and staff; product and inventory mutations are owner-only. Backend dependencies enforce authorization independently of frontend controls. Passwords are Argon2id-hashed; opaque session cookies are validated server-side and only their hashes are stored. Protected mutations enforce configured Origin checks. Inventory movement actor identity is derived from the authenticated principal.
 
-Sales are recorded by the backend when submitted and deduct inventory as part of that operation. The current frontend does not include sales screens or workflows.
+Sales are recorded by the backend when submitted and deduct inventory as part of that operation. The frontend displays server-returned sale totals and timestamps; it does not supply actor IDs, choose a sale timestamp, or calculate authoritative totals. Sales recovery uses a persistent browser marker and an explicit same-key replay, while backend idempotency remains authoritative. This is not an exactly-once guarantee; clearing or losing local recovery state can prevent the frontend from recovering the original key.
 
 ## Technology
 
@@ -84,7 +86,7 @@ Frontend milestone tests use mocked API responses. This README does not claim li
 
 ## Current limitations
 
-These capabilities are not implemented as application features: sales frontend workflows; supplier or POS integrations; procurement or purchasing workflows; reorder recommendations or automation; dashboards and analytics; AI recommendations or explanations; CSV import/export; and Docker/Compose deployment. Complete physical-count semantics and movement reason codes also remain outstanding. See the [MVP implementation plan](docs/MVP_IMPLEMENTATION_PLAN.md) for status and intended sequence. The project is not presented as production-ready.
+These capabilities are not implemented as application features: supplier or POS integrations; procurement or purchasing workflows; reorder recommendations or automation; dashboards and analytics; AI recommendations or explanations; CSV import/export; and Docker/Compose deployment. Complete physical-count semantics and movement reason codes also remain outstanding. The sales frontend has not been validated in a real browser against a live backend. See the [MVP implementation plan](docs/MVP_IMPLEMENTATION_PLAN.md) for status and intended sequence. The project is not presented as production-ready.
 
 ## Project documentation
 
