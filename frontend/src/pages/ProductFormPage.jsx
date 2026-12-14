@@ -3,88 +3,17 @@ import { Link, useNavigate } from 'react-router-dom'
 import { ApiError } from '../api/client.js'
 import { inventoryApi } from '../api/inventory.js'
 import { parseFieldValidation } from '../utils/fieldValidation.js'
-
-const EMPTY_PRODUCT = {
-  sku: '', name: '', description: '', category: '', unit: '', cost_price: '',
-  selling_price: '', reorder_level: '0', safety_stock: '0', lead_time_days: '0', is_active: true,
-}
-const REQUIRED_TEXT = { sku: 100, name: 255, unit: 50 }
-const INTEGER_FIELDS = ['reorder_level', 'safety_stock', 'lead_time_days']
-const PRODUCT_FIELD_LABELS = {
-  sku: 'SKU', name: 'Name', description: 'Description', category: 'Category', unit: 'Unit',
-  cost_price: 'Cost price', selling_price: 'Selling price', reorder_level: 'Reorder level',
-  safety_stock: 'Safety stock', lead_time_days: 'Lead time (days)',
-}
-const PRODUCT_VALIDATION_FIELDS = Object.fromEntries(
-  Object.keys(PRODUCT_FIELD_LABELS).map((field) => [field, field]),
-)
-
-function formFromProduct(product) {
-  return {
-    ...product,
-    description: product.description ?? '',
-    category: product.category ?? '',
-    cost_price: String(product.cost_price),
-    selling_price: String(product.selling_price),
-    reorder_level: String(product.reorder_level),
-    safety_stock: String(product.safety_stock),
-    lead_time_days: String(product.lead_time_days),
-  }
-}
-
-function validate(values) {
-  const errors = {}
-  const add = (field, message) => { errors[field] = message }
-  for (const [field, max] of Object.entries(REQUIRED_TEXT)) {
-    const value = values[field].trim()
-    if (!value) add(field, `${PRODUCT_FIELD_LABELS[field]} is required.`)
-    else if (value.length > max) add(field, `${PRODUCT_FIELD_LABELS[field]} must be ${max} characters or fewer.`)
-  }
-  if (values.category.trim().length > 100) add('category', 'Category must be 100 characters or fewer.')
-  for (const field of ['cost_price', 'selling_price']) {
-    const value = values[field].trim()
-    if (!value) add(field, `${PRODUCT_FIELD_LABELS[field]} is required.`)
-    else {
-      const amount = /^(?:\d+(?:\.\d{0,2})?|\.\d{1,2})$/.test(value)
-      const [whole = '', fraction = ''] = value.split('.')
-      const significantDigits = whole.replace(/^0+/, '').length + fraction.length
-      if (!amount || significantDigits > 12) {
-        add(field, `${PRODUCT_FIELD_LABELS[field]} must be a nonnegative amount with up to 12 digits and 2 decimal places.`)
-      }
-    }
-  }
-  for (const field of INTEGER_FIELDS) {
-    if (!/^\d+$/.test(values[field]) || !Number.isSafeInteger(Number(values[field]))) {
-      add(field, `${PRODUCT_FIELD_LABELS[field]} must be a nonnegative whole number.`)
-    }
-  }
-  return errors
-}
-
-function toPayload(values) {
-  return {
-    sku: values.sku.trim(),
-    name: values.name.trim(),
-    description: values.description.trim() || null,
-    category: values.category.trim() || null,
-    unit: values.unit.trim(),
-    cost_price: values.cost_price.trim(),
-    selling_price: values.selling_price.trim(),
-    reorder_level: Number(values.reorder_level),
-    safety_stock: Number(values.safety_stock),
-    lead_time_days: Number(values.lead_time_days),
-    is_active: values.is_active,
-  }
-}
-
-function changesOnly(original, candidate) {
-  const changed = {}
-  for (const [key, value] of Object.entries(candidate)) {
-    const previous = original[key] ?? (key === 'description' || key === 'category' ? null : original[key])
-    if (previous !== value) changed[key] = value
-  }
-  return changed
-}
+import {
+  EMPTY_PRODUCT,
+  INTEGER_FIELDS,
+  PRODUCT_FIELD_LABELS,
+  PRODUCT_VALIDATION_FIELDS,
+  REQUIRED_TEXT,
+  changesOnly,
+  formFromProduct,
+  toPayload,
+  validate,
+} from '../utils/productForm.js'
 
 function apiFeedback(error) {
   if (!(error instanceof ApiError)) return 'The product could not be saved. Check your connection and try again.'
@@ -208,6 +137,7 @@ export default function ProductFormPage({ productId }) {
         </div>
       )}
       {editing && <p className="unit-lock-note">Product units become immutable once a balance row or stock movement exists. If history exists, the server will reject a unit change; no requested unit change is silently removed.</p>}
+      <p className="sale-field-help product-thresholds-note">Leave Reorder level, Safety stock, or Lead time blank to keep them unconfigured; enter 0 for an explicit zero. Blank fields never submit a hidden zero.</p>
       <form className="product-form" onSubmit={submit} noValidate>
         <div className="product-form-grid">
           {['sku', 'name', 'description', 'category', 'unit', 'cost_price', 'selling_price', 'reorder_level', 'safety_stock', 'lead_time_days'].map((field) => {
@@ -218,6 +148,7 @@ export default function ProductFormPage({ productId }) {
             const numeric = ['cost_price', 'selling_price'].includes(field)
               ? 'decimal'
               : INTEGER_FIELDS.includes(field) ? 'numeric' : undefined
+            const optionalThreshold = INTEGER_FIELDS.includes(field)
             return (
               <div className="form-field" key={field}>
                 <label htmlFor={id}>{PRODUCT_FIELD_LABELS[field]}</label>
@@ -230,6 +161,7 @@ export default function ProductFormPage({ productId }) {
                   <input id={id} name={field} type="text" inputMode={numeric} value={value} onChange={change}
                     required={['sku', 'name', 'unit', 'cost_price', 'selling_price'].includes(field)}
                     maxLength={REQUIRED_TEXT[field] || (field === 'category' ? 100 : undefined)}
+                    aria-label={optionalThreshold ? `${PRODUCT_FIELD_LABELS[field]} (optional — blank keeps it unconfigured)` : undefined}
                     ref={(element) => { fieldRefs.current[field] = element }}
                     aria-invalid={validationErrors[field] ? 'true' : undefined}
                     aria-describedby={validationErrors[field] ? errorId : undefined} />

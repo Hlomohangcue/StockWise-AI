@@ -5,9 +5,12 @@ import { AuthErrorState, LoadingState } from './components/ProtectedRoute.jsx'
 import { useAuth } from './auth/useAuth.js'
 import LoginPage from './pages/LoginPage.jsx'
 import PasswordChangePage from './pages/PasswordChangePage.jsx'
+import DashboardPage from './pages/DashboardPage.jsx'
 import InventoryPage from './pages/InventoryPage.jsx'
 import ProductDetailsPage from './pages/ProductDetailsPage.jsx'
 import ProductFormPage from './pages/ProductFormPage.jsx'
+import ReorderPage from './pages/ReorderPage.jsx'
+import ReorderDetailPage from './pages/ReorderDetailPage.jsx'
 import { UncertainStockOperationProvider } from './components/UncertainStockOperationProvider.jsx'
 import { SalesSubmissionProvider } from './components/SalesSubmissionProvider.jsx'
 import SalesPage from './pages/SalesPage.jsx'
@@ -46,27 +49,6 @@ function RequireRole({ role, children }) {
   return children
 }
 
-function WorkspacePage({ role }) {
-  return (
-    <section className="workspace-card">
-      <p className="eyebrow">{role} workspace</p>
-      <h2>{role === 'owner' ? 'Owner workspace' : 'Staff workspace'}</h2>
-      <p>StockWise business screens will be added in later milestones.</p>
-    </section>
-  )
-}
-
-function HomePage() {
-  const { user } = useAuth()
-  return (
-    <section className="workspace-card">
-      <p className="eyebrow">Signed in as {user.role}</p>
-      <h2>Welcome to StockWise</h2>
-      <p>Your account is ready. Browse products and current stock from Inventory.</p>
-    </section>
-  )
-}
-
 function NotFound() {
   return <Navigate to="/" replace />
 }
@@ -81,6 +63,11 @@ function ProductFormRoute() {
   return <ProductFormPage key={productId} productId={productId} />
 }
 
+function ReorderDetailRoute() {
+  const { productId } = useParams()
+  return <ReorderDetailPage key={productId} productId={productId} />
+}
+
 function App() {
   return (
     <UncertainStockOperationProvider>
@@ -90,30 +77,18 @@ function App() {
         <Route path="/password-change" element={<PasswordChangePage />} />
         <Route element={<ProtectedRoute />}>
           <Route path="/app" element={<SalesSubmissionProvider><AppShell /></SalesSubmissionProvider>}>
-            <Route index element={<HomePage />} />
+            <Route index element={<DashboardPage />} />
             <Route path="inventory" element={<InventoryPage />} />
             <Route path="inventory/products/new" element={<RequireRole role="owner"><ProductFormPage /></RequireRole>} />
             <Route path="inventory/products/:productId" element={<ProductDetailsRoute />} />
             <Route path="inventory/products/:productId/edit" element={<RequireRole role="owner"><ProductFormRoute /></RequireRole>} />
+            <Route path="reorder" element={<ReorderPage />} />
+            <Route path="reorder/:productId" element={<ReorderDetailRoute />} />
             <Route path="sales" element={<SalesPage />} />
             <Route path="sales/:saleId" element={<SaleDetailsPage />} />
             <Route path="sales/new" element={<RequireRole role="owner"><SaleCreatePage /></RequireRole>} />
-            <Route
-              path="owner"
-              element={
-                <RequireRole role="owner">
-                  <WorkspacePage role="owner" />
-                </RequireRole>
-              }
-            />
-            <Route
-              path="staff"
-              element={
-                <RequireRole role="staff">
-                  <WorkspacePage role="staff" />
-                </RequireRole>
-              }
-            />
+            <Route path="owner" element={<RequireRole role="owner"><Navigate to="/app" replace /></RequireRole>} />
+            <Route path="staff" element={<RequireRole role="staff"><Navigate to="/app" replace /></RequireRole>} />
           </Route>
         </Route>
         <Route path="*" element={<NotFound />} />

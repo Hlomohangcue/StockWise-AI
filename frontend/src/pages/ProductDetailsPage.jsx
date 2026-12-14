@@ -4,7 +4,9 @@ import { ApiError } from '../api/client.js'
 import { inventoryApi, MOVEMENT_PAGE_SIZE } from '../api/inventory.js'
 import { useAuth } from '../auth/useAuth.js'
 import StockOperationPanel from '../components/StockOperationPanel.jsx'
+import TrackingPanel from '../components/TrackingPanel.jsx'
 import { useUncertainStockOperations } from '../components/uncertainStockOperationContext.js'
+import { formatUtcTimestamp } from '../utils/reorderFormatting.js'
 
 function errorMessage(error) {
   if (error instanceof ApiError) {
@@ -307,8 +309,15 @@ export default function ProductDetailsPage({ productId }) {
           <div><dt>Reorder level</dt><dd>{displayValue(product.reorder_level)}</dd></div>
           <div><dt>Safety stock</dt><dd>{displayValue(product.safety_stock)}</dd></div>
           <div><dt>Lead time</dt><dd>{displayValue(product.lead_time_days)} days</dd></div>
+          <div><dt>Inventory tracking</dt><dd>{product.tracking_started_at ? `Active since ${formatUtcTimestamp(product.tracking_started_at)}` : 'Not activated'}</dd></div>
         </dl>
       </section>
+
+      <TrackingPanel
+        product={product}
+        canActivate={user?.role === 'owner'}
+        onActivated={(updated) => setProduct(updated)}
+      />
 
       {user?.role === 'owner' && (
         <>

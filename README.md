@@ -1,6 +1,26 @@
 # StockWise AI
 
-StockWise AI is an inventory-management foundation for African small and medium-sized businesses, initially targeting Lesotho. The project aims to help businesses keep reliable product, stock, and purchasing records. The current application delivers authenticated product and inventory workflows; purchasing decision support and AI capabilities remain future work.
+StockWise AI is an inventory-management and reorder-intelligence application for African small and medium-sized businesses, initially targeting Lesotho. It helps businesses keep reliable product, stock, and purchasing records and identifies which products need replenishment. The current application delivers authenticated product and inventory workflows, deterministic reorder recommendations, an inventory overview dashboard, and deterministic replenishment recommendations. AI assistant, purchasing approval, and CSV workflows remain future work.
+
+## Submission milestone summary (14 December 2026)
+
+**What is built and locally verified:**
+
+| Capability | Backend | Frontend |
+|---|---|---|
+| Product management (create, edit, deactivate/reactivate, unit immutability) | Implemented and tested | Implemented and tested |
+| Inventory movements (receive, issue, adjust; movement history) | Implemented and tested | Implemented and tested |
+| Sales recording and history (atomic, actor-attributed, idempotent) | Implemented and tested | Implemented and tested |
+| Owner tracking activation (idempotent, server-attributed, atomic) | Implemented and tested | Implemented and tested |
+| Deterministic reorder recommendations (30/14/14 rules, Decimal precision) | Implemented and tested | Implemented and tested |
+| Inventory overview dashboard (stock classification, unit totals, diagnostics) | Implemented and tested (via reorder API) | Implemented and tested |
+| Nullable reorder thresholds (NULL = unconfigured; 0 = explicit zero) | Implemented and tested | Implemented and tested |
+| Local authentication, staff lifecycle, ownership transfer | Implemented and tested | Implemented and tested |
+| Docker Compose deployment with persistent SQLite | Configured and running in production | — |
+
+**What is NOT yet implemented:** product text/SKU search (FR-01); full physical-count workflow and reason codes (FR-02); returns, corrections, and cancellations (FR-03); AI inventory assistant (FR-06); purchase recommendations and approval (FR-07); CSV import/export (FR-08).
+
+**Production deployment state:** application is live at `https://stockwise.slimeshustlers.com`. Production database is at migration `0012_sale_idempotency_validation`. **Migration `0013_product_tracking` and the updated backend and frontend images have NOT yet been released to production.** A controlled release sequence is required before the new tracking and reorder features become live.
 
 ## Current implementation
 
@@ -8,23 +28,27 @@ StockWise AI is an inventory-management foundation for African small and medium-
 
 The React/Vite application provides:
 
-- Owner and staff login, session restoration, logout, protected routes, and role-aware navigation.
+- Owner and staff login, session restoration, logout, protected routes, and role-aware navigation (Overview, Reorder, Inventory, Sales).
 - A shared, paginated product catalogue with All, Active, and Inactive filters and current on-hand quantities.
-- Product details and read-only, paginated movement history.
-- Owner-only product creation, editing, deactivation, and reactivation. Staff retain read-only product and inventory views.
-- Owner-only stock receiving, issuing, and target-balance adjustments. Operations require review and confirmation; the backend prevents issue operations from taking stock below zero.
-- Sales history is available to owners and staff; only owners can record multi-item sales with explicit actual unit prices and a review/confirmation step.
-- Uncertain sale submissions are saved locally with their original idempotency key and payload. The owner can explicitly replay that same request; the frontend does not automatically retry sale POSTs.
-- Field-level validation feedback, accessible error associations and focus, and general error summaries.
-- Cross-tab safeguards reduce duplicate stock-operation risk using origin-wide `localStorage` markers, a Web Lock per product, a shared-state lock, and storage events to notify other tabs. Required coordination and storage failures disable stock operations. Markers are limited to the same origin and browser profile; they do not coordinate across devices or separate profiles. Phase 7 tab-scoped `sessionStorage` guards are imported into shared state. Manual stock-operation APIs have no backend idempotency key, so these safeguards do not guarantee exactly-once execution. If a tab closes or crashes during an in-flight POST, its Web Lock is released while the pending marker remains. Another tab can reconcile and clear that marker after successful balance and movement-history reads, potentially before the original request commits; a duplicate operation could then become possible. This crash-window risk is accepted for the MVP. The UI does not automatically retry stock-changing requests.
+- Product details and read-only, paginated movement history. Product details page shows tracking activation state and, for owners, an activation control.
+- Owner-only product creation, editing, deactivation, and reactivation. Reorder threshold fields (`Reorder level`, `Safety stock`, `Lead time`) support three states: blank (not yet configured — submits JSON null), explicit zero (submits numeric 0), and a positive integer. Staff retain read-only product and inventory views.
+- Owner-only stock receiving, issuing, and target-balance adjustments.
+- Sales history is available to owners and staff; only owners can record multi-item sales.
+- Reorder recommendation list page: paginated list of all products with actionable/non-actionable status, suggested quantities (backend-calculated), and plain-language explanations of each reason code.
+- Reorder recommendation detail page: full backend calculation breakdown (window, ADD, calculated and effective ROP, target stock, suggested quantity) and an explanation narrative.
+- Inventory overview dashboard: active-product count, out-of-stock/low-stock/healthy/reorder-attention counts for active tracked products only; diagnostic counts for untracked, insufficient-history, missing-configuration, zero-demand, and inactive products; per-unit on-hand quantity totals (heterogeneous units never combined); recent stock movements. All figures come from the backend reorder API responses.
+- Cross-tab safeguards for uncertain stock operations and uncertain sale durable recovery (see existing README text below).
+- Field-level validation feedback, accessible error associations, and general error summaries.
 
-The frontend does not provide product search or arbitrary sorting. It does not calculate authoritative stock balances or accept actor identities from the user interface.
+The frontend does not calculate reorder recommendations, stock balances, or sale totals independently. All quantities, recommendations, and classifications are sourced from backend API responses.
 
 ### Backend
 
-The FastAPI backend provides product and inventory APIs, local authentication and staff lifecycle operations, and sales recording/history APIs. Product and inventory reads are available to authenticated owners and staff; product and inventory mutations are owner-only. Backend dependencies enforce authorization independently of frontend controls. Passwords are Argon2id-hashed; opaque session cookies are validated server-side and only their hashes are stored. Protected mutations enforce configured Origin checks. Inventory movement actor identity is derived from the authenticated principal.
+The FastAPI backend provides product and inventory APIs, local authentication and staff lifecycle operations, sales recording/history APIs, owner-only tracking activation, and paginated reorder recommendation APIs (readable by both owner and staff). Product and inventory reads are available to authenticated owners and staff; product and inventory mutations are owner-only. Tracking activation is owner-only, idempotent, server-attributed, and serialized at the database level. Reorder calculations are deterministic, read-only, and use Decimal arithmetic throughout; only the final suggested quantity is ceiling-rounded to 0.001.
 
-Sales are recorded by the backend when submitted and deduct inventory as part of that operation. The frontend displays server-returned sale totals and timestamps; it does not supply actor IDs, choose a sale timestamp, or calculate authoritative totals. Sales recovery uses a persistent browser marker and an explicit same-key replay, while backend idempotency remains authoritative. This is not an exactly-once guarantee; clearing or losing local recovery state can prevent the frontend from recovering the original key.
+Alembic migration chain in the working tree: 0001 through **0013_product_tracking** (13 migrations). Production is at **0012_sale_idempotency_validation**; migration 0013 has not yet been applied.
+
+Backend dependencies enforce authorization independently of frontend controls. Passwords are Argon2id-hashed; opaque session cookies are validated server-side. Protected mutations enforce configured Origin checks.
 
 ## Technology
 
@@ -86,7 +110,28 @@ Frontend milestone tests use mocked API responses. This README does not claim li
 
 ## Current limitations
 
-These capabilities are not implemented as application features: supplier or POS integrations; procurement or purchasing workflows; reorder recommendations or automation; dashboards and analytics; AI recommendations or explanations; CSV import/export; and Docker/Compose deployment. Complete physical-count semantics and movement reason codes also remain outstanding. The sales frontend has not been validated in a real browser against a live backend. See the [MVP implementation plan](docs/MVP_IMPLEMENTATION_PLAN.md) for status and intended sequence. The project is not presented as production-ready.
+**Not yet implemented** (original PRD requirements still outstanding):
+
+- **FR-01** Product text/SKU search and arbitrary sorting.
+- **FR-02** Full physical-count workflow with reason codes (`physical_count`, `damaged`, `lost`, `found`, `other`) and counted-quantity model; the current adjustment endpoint accepts a free-text reason and a target balance only.
+- **FR-03** Returns, corrections, and cancellations as separate linked transactions.
+- **FR-06** AI inventory assistant and OpenAI integration.
+- **FR-07** Purchase recommendations and approval workflow.
+- **FR-08** CSV product import and export.
+
+**Not yet released to production** (implemented locally and built):
+
+- Migration `0013_product_tracking` and the updated backend image.
+- Stage B frontend build (reorder pages, dashboard, tracking activation, nullable thresholds).
+- Production smoke checks after the controlled release.
+
+**Known frontend audit gaps (Stage B, PASS WITH GAPS):**
+
+- Medium: Dashboard `Promise.all` causes total failure when any one of three API calls fails; partial metrics cannot be shown.
+- Low: Frontend reorder response validator does not enforce that `suggested_quantity` and `effective_reorder_point` are non-null when `actionable: true` (the current backend guarantees this, but a future contract change would not be caught client-side).
+- Low: Tracking activation failure messaging could more explicitly invite retry.
+
+Sales, stock-operation cross-tab coordination, and sale durable recovery caveats remain as documented previously. No real-browser E2E validation has been run against the live backend. The project is not presented as production-ready for the new features until the controlled release sequence is completed.
 
 ## Project documentation
 

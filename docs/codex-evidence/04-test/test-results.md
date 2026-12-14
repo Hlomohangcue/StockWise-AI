@@ -303,3 +303,14 @@ The following checks are recorded separately from T-026. T-027a is the focused r
 | T-027d | 2026-12-11 | `frontend`: `npm.cmd run build` | Exit 0; passed; 69 modules transformed. | Final production build. |
 
 No backend tests were run. No application database was accessed, and no migration or deployment was performed. The accepted stock-operation crash-window limitation remains; no exactly-once guarantee is claimed. The build output is ignored under `frontend/dist/`.
+
+## 2026-12-14 Stage A and Stage B operator verification
+
+These checks were run on the dirty `main` working tree before the Stage A and Stage B commits. `DATABASE_URL` for the pytest process pointed at a new temporary SQLite file outside `backend/data`. No active or archived application database was accessed, and migration `0013_product_tracking` was not applied to production. The 2026-12-12 Kiro-reported counts were not reused. R-014 remains **PASS WITH GAPS**; this run did not change the dashboard `Promise.all` failure behavior, the reorder actionable co-constraint, or the tracking-activation retry copy.
+
+| Run ID | Date | Command/environment | Result | Scope and evidence |
+|---|---|---|---|---|
+| T-033 | 2026-12-14 | repo root: `.\.venv\Scripts\python.exe -m pytest backend/tests -q --tb=line -p no:cacheprovider` | Exit 0; 433 passed, 1 warning, 318.46s. | Full backend suite. The warning is `StarletteDeprecationWarning` from `fastapi/testclient.py` importing Starlette's `TestClient` (`httpx` versus `httpx2`). No separate focused Stage A suite was run. |
+| T-034a | 2026-12-14 | `frontend`: `.\node_modules\.bin\vitest.cmd run --configLoader runner` | Exit 0; 238 passed across 10 files, 41.81s. | Full frontend suite. No separate focused Stage B suite was run. |
+| T-034b | 2026-12-14 | `frontend`: `npm.cmd run lint` | Exit 0. Oxlint printed no diagnostics. npm printed `Unknown env config "devdir"`. | Frontend lint. |
+| T-034c | 2026-12-14 | `frontend`: `.\node_modules\.bin\vite.cmd build --configLoader runner` | Exit 0; 76 modules transformed, 2.31s. | Production build. Output under `frontend/dist/` is not committed. |

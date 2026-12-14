@@ -8,6 +8,7 @@ import { useAuth } from './auth/useAuth.js'
 import { ApiError, authApi, SESSION_EXPIRED_EVENT } from './api/client.js'
 import { inventoryApi } from './api/inventory.js'
 import { salesApi } from './api/sales.js'
+import { reorderApi } from './api/reorder.js'
 import { PENDING_SALE_STORAGE_KEY } from './components/salesSubmissionCoordination.js'
 
 vi.mock('./api/client.js', () => {
@@ -42,12 +43,14 @@ vi.mock('./api/inventory.js', () => ({
     getProduct: vi.fn(),
     getBalance: vi.fn(),
     getProductMovements: vi.fn(),
+    listMovements: vi.fn(),
     createProduct: vi.fn(),
     updateProduct: vi.fn(),
     deactivateProduct: vi.fn(),
     receiveStock: vi.fn(),
     issueStock: vi.fn(),
     adjustStock: vi.fn(),
+    activateProductTracking: vi.fn(),
   },
 }))
 
@@ -57,6 +60,14 @@ vi.mock('./api/sales.js', () => ({
     listSales: vi.fn(),
     getSale: vi.fn(),
     createSale: vi.fn(),
+  },
+}))
+
+vi.mock('./api/reorder.js', () => ({
+  REORDER_PAGE_SIZE: 20,
+  reorderApi: {
+    listReorderRecommendations: vi.fn(),
+    getReorderRecommendation: vi.fn(),
   },
 }))
 
@@ -135,6 +146,62 @@ function saleFixture() {
       line_total: '25.00',
       stock_movement_id: 61,
     }],
+  }
+}
+
+function reorderItemFixture(overrides = {}) {
+  return {
+    product_id: 5,
+    sku: 'SKU-5',
+    name: 'Tea',
+    unit: 'kg',
+    is_active: true,
+    tracking_started_at: '2026-11-20T09:00:00',
+    as_of: '2026-12-11T14:01:59',
+    window_start: '2026-12-01T14:01:59',
+    window_end: '2026-12-11T14:01:59',
+    elapsed_tracking_days: '21',
+    total_sold_in_window: '40.000',
+    average_daily_demand: '2',
+    lead_time_days: 7,
+    safety_stock: 5,
+    configured_reorder_level: 10,
+    calculated_reorder_point: '19',
+    effective_reorder_point: '19',
+    on_hand: '10.000',
+    target_stock_level: '47',
+    suggested_quantity: '37.000',
+    actionable: true,
+    reason: 'low_stock',
+    ...overrides,
+  }
+}
+
+function reorderPageFixture({
+  items, total = items.length, page = 1, page_size = 20, has_next,
+} = {}) {
+  const total_pages = total === 0 ? 0 : Math.ceil(total / page_size)
+  return {
+    items,
+    total,
+    page,
+    page_size,
+    total_pages,
+    has_next: has_next ?? (page < total_pages),
+    has_previous: page > 1 && total_pages > 0,
+    as_of: '2026-12-11T14:01:59',
+  }
+}
+
+function movementPageFixture(items) {
+  return {
+    items,
+    total: items.length,
+    page: 1,
+    page_size: 20,
+    total_pages: items.length === 0 ? 0 : 1,
+    has_next: false,
+    has_previous: false,
   }
 }
 
@@ -244,10 +311,19 @@ beforeEach(() => {
     safety_stock: 1,
     lead_time_days: 5,
     is_active: true,
+    tracking_started_at: null,
+    tracking_activated_by_user_id: null,
   })
   inventoryApi.getProductMovements.mockResolvedValue({
     items: [], total: 0, page: 1, page_size: 20, total_pages: 0,
     has_next: false, has_previous: false,
+  })
+  inventoryApi.listMovements.mockResolvedValue(movementPageFixture([]))
+  inventoryApi.activateProductTracking.mockResolvedValue({
+    id: 5, sku: 'SKU-5', name: 'Tea', unit: 'kg',
+    cost_price: '14.25', selling_price: '19.99',
+    reorder_level: 2, safety_stock: 1, lead_time_days: 5, is_active: true,
+    tracking_started_at: '2026-12-11T09:00:00', tracking_activated_by_user_id: 1,
   })
   inventoryApi.createProduct.mockResolvedValue({ id: 5 })
   inventoryApi.updateProduct.mockResolvedValue({
@@ -270,6 +346,8 @@ beforeEach(() => {
   salesApi.listSales.mockResolvedValue(salesPageFixture())
   salesApi.getSale.mockResolvedValue(saleFixture())
   salesApi.createSale.mockResolvedValue(saleFixture())
+  reorderApi.listReorderRecommendations.mockResolvedValue(reorderPageFixture({ items: [] }))
+  reorderApi.getReorderRecommendation.mockResolvedValue(reorderItemFixture())
 })
 
 describe('StockWise authentication and access control', () => {
@@ -289,7 +367,7 @@ describe('StockWise authentication and access control', () => {
     cleanup()
 
     renderApp('/app/inventory/products/new')
-    expect(await screen.findByRole('heading', { name: 'Welcome to StockWise' })).not.toBeNull()
+    expect(await screen.findByRole('heading', { name: 'Inventory overview' })).not.toBeNull()
     expect(inventoryApi.createProduct).not.toHaveBeenCalled()
   })
 
@@ -307,8 +385,8 @@ describe('StockWise authentication and access control', () => {
 
     await waitFor(() => expect(inventoryApi.createProduct).toHaveBeenCalledWith({
       sku: 'NEW-1', name: 'Green tea', description: null, category: null, unit: 'kg',
-      cost_price: '12.30', selling_price: '15.40', reorder_level: 0,
-      safety_stock: 0, lead_time_days: 0, is_active: true,
+      cost_price: '12.30', selling_price: '15.40', reorder_level: null,
+      safety_stock: null, lead_time_days: null, is_active: true,
     }))
     expect(await screen.findByRole('heading', { name: 'Tea' })).not.toBeNull()
   })
@@ -1256,7 +1334,7 @@ describe('StockWise authentication and access control', () => {
     await user.type(await screen.findByLabelText('Password'), 'owner password')
     await user.click(screen.getByRole('button', { name: 'Sign in' }))
 
-    expect(await screen.findByRole('heading', { name: 'Welcome to StockWise' })).not.toBeNull()
+    expect(await screen.findByRole('heading', { name: 'Inventory overview' })).not.toBeNull()
     expect(authApi.login).toHaveBeenCalledWith({
       email: 'owner@example.com',
       password: 'owner password',
@@ -1284,15 +1362,13 @@ describe('StockWise authentication and access control', () => {
     expect(screen.queryByRole('navigation')).toBeNull()
   })
 
-  it.each([
-    ['owner', 'Owner workspace', 'Staff workspace'],
-    ['staff', 'Staff workspace', 'Owner workspace'],
-  ])('restores a %s session with only its role navigation', async (role, visible, hidden) => {
+  it.each(['owner', 'staff'])('restores a %s session with the shared business navigation', async (role) => {
     authApi.me.mockResolvedValue(identity(role))
     renderApp('/app')
 
-    expect(await screen.findByRole('link', { name: visible })).not.toBeNull()
-    expect(screen.queryByRole('link', { name: hidden })).toBeNull()
+    for (const label of ['Overview', 'Reorder', 'Inventory', 'Sales']) {
+      expect(await screen.findByRole('link', { name: label })).not.toBeNull()
+    }
     expect(screen.getByText(`${role}@example.com`)).not.toBeNull()
   })
 
@@ -1307,7 +1383,7 @@ describe('StockWise authentication and access control', () => {
     authApi.me.mockResolvedValue(identity('staff'))
     renderApp('/app/owner')
 
-    expect(await screen.findByRole('heading', { name: 'Welcome to StockWise' })).not.toBeNull()
+    expect(await screen.findByRole('heading', { name: 'Inventory overview' })).not.toBeNull()
     expect(screen.queryByRole('link', { name: 'Owner workspace' })).toBeNull()
   })
 
@@ -1362,7 +1438,7 @@ describe('StockWise authentication and access control', () => {
 
     expect(await screen.findByRole('heading', { name: 'Unable to connect' })).not.toBeNull()
     await user.click(screen.getByRole('button', { name: 'Try again' }))
-    expect(await screen.findByRole('link', { name: 'Staff workspace' })).not.toBeNull()
+    expect(await screen.findByRole('link', { name: 'Reorder' })).not.toBeNull()
   })
 
   it('does not interpret an unrelated 403 as an expired session', async () => {
@@ -1513,7 +1589,7 @@ describe('StockWise authentication and access control', () => {
 
     cleanup()
     renderApp('/app/sales/new')
-    expect(await screen.findByRole('heading', { name: 'Welcome to StockWise' })).not.toBeNull()
+    expect(await screen.findByRole('heading', { name: 'Inventory overview' })).not.toBeNull()
     expect(salesApi.createSale).not.toHaveBeenCalled()
   })
 
@@ -1685,5 +1761,391 @@ describe('StockWise authentication and access control', () => {
     expect(await screen.findByRole('heading', { name: 'Sale details' })).not.toBeNull()
     expect(salesApi.createSale).toHaveBeenCalledTimes(2)
     expect(salesApi.createSale.mock.calls[1]).toEqual(firstRequest)
+  })
+})
+
+describe('StockWise Stage B business workflows', () => {
+  it('submits explicit zeros when the owner types them into blank threshold fields', async () => {
+    const user = userEvent.setup()
+    authApi.me.mockResolvedValue(identity('owner'))
+    renderApp('/app/inventory/products/new')
+
+    await user.type(await screen.findByLabelText('SKU'), 'ZERO-1')
+    await user.type(screen.getByLabelText('Name'), 'Zero thresholds')
+    await user.type(screen.getByLabelText('Unit'), 'kg')
+    await user.type(screen.getByLabelText('Cost price'), '1.00')
+    await user.type(screen.getByLabelText('Selling price'), '2.00')
+    await user.type(screen.getByLabelText(/Reorder level/), '0')
+    await user.type(screen.getByLabelText(/Safety stock/), '0')
+    await user.type(screen.getByLabelText(/Lead time/), '0')
+    await user.click(screen.getByRole('button', { name: 'Create product' }))
+
+    await waitFor(() => expect(inventoryApi.createProduct).toHaveBeenCalledWith({
+      sku: 'ZERO-1', name: 'Zero thresholds', description: null, category: null, unit: 'kg',
+      cost_price: '1.00', selling_price: '2.00', reorder_level: 0,
+      safety_stock: 0, lead_time_days: 0, is_active: true,
+    }))
+  })
+
+  it('renders unconfigured thresholds blank and preserves them through an unrelated edit', async () => {
+    const user = userEvent.setup()
+    authApi.me.mockResolvedValue(identity('owner'))
+    inventoryApi.getProduct.mockResolvedValue({
+      id: 5, sku: 'SKU-5', name: 'Tea', description: null, category: null, unit: 'kg',
+      cost_price: '14.25', selling_price: '19.99',
+      reorder_level: null, safety_stock: null, lead_time_days: null,
+      is_active: true, tracking_started_at: null, tracking_activated_by_user_id: null,
+    })
+    renderApp('/app/inventory/products/5/edit')
+
+    await screen.findByDisplayValue('Tea')
+    expect(screen.getByLabelText(/Reorder level/)).toHaveProperty('value', '')
+    expect(screen.getByLabelText(/Safety stock/)).toHaveProperty('value', '')
+    expect(screen.getByLabelText(/Lead time/)).toHaveProperty('value', '')
+
+    await user.clear(screen.getByLabelText('Name'))
+    await user.type(screen.getByLabelText('Name'), 'Renamed tea')
+    await user.click(screen.getByRole('button', { name: 'Save changes' }))
+
+    await waitFor(() => expect(inventoryApi.updateProduct).toHaveBeenCalledWith('5', { name: 'Renamed tea' }))
+    expect(inventoryApi.updateProduct.mock.calls[0][1]).not.toHaveProperty('reorder_level')
+    expect(inventoryApi.updateProduct.mock.calls[0][1]).not.toHaveProperty('safety_stock')
+    expect(inventoryApi.updateProduct.mock.calls[0][1]).not.toHaveProperty('lead_time_days')
+  })
+
+  it('sends a threshold change only when the owner moves it between null and a value', async () => {
+    const user = userEvent.setup()
+    authApi.me.mockResolvedValue(identity('owner'))
+    inventoryApi.getProduct.mockResolvedValue({
+      id: 5, sku: 'SKU-5', name: 'Tea', description: null, category: null, unit: 'kg',
+      cost_price: '14.25', selling_price: '19.99',
+      reorder_level: null, safety_stock: 4, lead_time_days: 2,
+      is_active: true, tracking_started_at: null, tracking_activated_by_user_id: null,
+    })
+    renderApp('/app/inventory/products/5/edit')
+
+    await screen.findByDisplayValue('Tea')
+    expect(screen.getByLabelText(/Safety stock/)).toHaveProperty('value', '4')
+
+    await user.type(screen.getByLabelText(/Reorder level/), '6')
+    await user.click(screen.getByRole('button', { name: 'Save changes' }))
+
+    await waitFor(() => expect(inventoryApi.updateProduct).toHaveBeenCalledWith('5', { reorder_level: 6 }))
+  })
+
+  it('lets an owner activate tracking once with confirmation and shows the server state', async () => {
+    const user = userEvent.setup()
+    authApi.me.mockResolvedValue(identity('owner'))
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    renderApp('/app/inventory/products/5')
+
+    await screen.findByRole('heading', { name: 'Demand tracking' })
+    expect(screen.getByText(/Tracking has not been activated for this product/)).not.toBeNull()
+    expect(screen.getByRole('button', { name: 'Activate tracking' })).not.toBeNull()
+
+    await user.click(screen.getByRole('button', { name: 'Activate tracking' }))
+    expect(inventoryApi.activateProductTracking).not.toHaveBeenCalled()
+
+    confirm.mockReturnValue(true)
+    await user.click(screen.getByRole('button', { name: 'Activate tracking' }))
+    await waitFor(() => expect(inventoryApi.activateProductTracking).toHaveBeenCalledTimes(1))
+    expect(inventoryApi.activateProductTracking).toHaveBeenCalledWith(5)
+    expect(await screen.findByText(/Tracking activated/)).not.toBeNull()
+    expect(await screen.findByText(/Tracking active since 2026-12-11 09:00:00 UTC/)).not.toBeNull()
+    expect(screen.queryByRole('button', { name: 'Activate tracking' })).toBeNull()
+  })
+
+  it('keeps tracking activation owner-only and read-only for staff', async () => {
+    authApi.me.mockResolvedValue(identity('staff'))
+    renderApp('/app/inventory/products/5')
+
+    await screen.findByRole('heading', { name: 'Demand tracking' })
+    expect(screen.getByText(/Tracking has not been activated for this product/)).not.toBeNull()
+    expect(screen.queryByRole('button', { name: 'Activate tracking' })).toBeNull()
+    expect(inventoryApi.activateProductTracking).not.toHaveBeenCalled()
+  })
+
+  it('shows a safe activation error and keeps the product usable when activation fails', async () => {
+    const user = userEvent.setup()
+    authApi.me.mockResolvedValue(identity('owner'))
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    inventoryApi.activateProductTracking.mockRejectedValue(
+      new ApiError(403, 'Owner access is required.'),
+    )
+    renderApp('/app/inventory/products/5')
+
+    await user.click(await screen.findByRole('button', { name: 'Activate tracking' }))
+    expect((await screen.findByRole('alert')).textContent).toMatch(/Only an owner can activate inventory tracking/)
+    expect(screen.getByRole('button', { name: 'Activate tracking' })).toHaveProperty('disabled', false)
+  })
+
+  it('renders an already-activated tracking state without offering activation again', async () => {
+    authApi.me.mockResolvedValue(identity('owner'))
+    inventoryApi.getProduct.mockResolvedValue({
+      id: 5, sku: 'SKU-5', name: 'Tea', description: null, category: null, unit: 'kg',
+      cost_price: '14.25', selling_price: '19.99',
+      reorder_level: 2, safety_stock: 1, lead_time_days: 5, is_active: true,
+      tracking_started_at: '2026-11-20T09:00:00', tracking_activated_by_user_id: 1,
+    })
+    renderApp('/app/inventory/products/5')
+
+    expect(await screen.findByText(/Tracking active since 2026-11-20 09:00:00 UTC/)).not.toBeNull()
+    expect(screen.queryByRole('button', { name: 'Activate tracking' })).toBeNull()
+    expect(screen.queryByText(/Activate tracking/)).toBeNull()
+  })
+
+  it('lists backend reorder recommendations with status, quantity, and explanations', async () => {
+    authApi.me.mockResolvedValue(identity('owner'))
+    reorderApi.listReorderRecommendations.mockResolvedValue(reorderPageFixture({
+      items: [
+        reorderItemFixture(),
+        reorderItemFixture({
+          product_id: 6, sku: 'SKU-6', name: 'Flour', unit: 'bag',
+          actionable: false, reason: 'tracking_not_activated',
+          window_start: null, window_end: null, elapsed_tracking_days: null,
+          total_sold_in_window: null, average_daily_demand: null,
+          calculated_reorder_point: null, effective_reorder_point: null,
+          target_stock_level: null, suggested_quantity: null,
+        }),
+      ],
+      total: 21,
+    }))
+    renderApp('/app/reorder')
+
+    expect(await screen.findByRole('heading', { name: 'Reorder recommendations' })).not.toBeNull()
+    expect(await screen.findByText(/Calculated by StockWise as of 2026-12-11 14:01:59 UTC/)).not.toBeNull()
+    expect(screen.getByRole('link', { name: 'Tea' })).not.toBeNull()
+    expect(screen.getByRole('link', { name: 'Flour' })).not.toBeNull()
+    expect(screen.getByText('37.000')).not.toBeNull()
+    expect(screen.getAllByText('Low stock').length).toBeGreaterThan(0)
+    expect(screen.getAllByText('Non-actionable').length).toBeGreaterThan(0)
+    expect(screen.getByText('Tracking has not been activated')).not.toBeNull()
+    expect(screen.getByText(/Page 1 of 2 · 21 products/)).not.toBeNull()
+    expect(reorderApi.listReorderRecommendations).toHaveBeenCalledWith(
+      expect.objectContaining({ page: 1, page_size: 20 }),
+    )
+  })
+
+  it('paginates and refreshes reorder recommendations using backend metadata', async () => {
+    const user = userEvent.setup()
+    authApi.me.mockResolvedValue(identity('owner'))
+    reorderApi.listReorderRecommendations.mockImplementation(async ({ page }) => reorderPageFixture({
+      items: [reorderItemFixture()],
+      total: 21,
+      page,
+    }))
+    renderApp('/app/reorder')
+
+    await screen.findByText(/Page 1 of 2 · 21 products/)
+    await user.click(screen.getByRole('button', { name: 'Next' }))
+    expect(await screen.findByText(/Page 2 of 2 · 21 products/)).not.toBeNull()
+    expect(reorderApi.listReorderRecommendations).toHaveBeenLastCalledWith(
+      expect.objectContaining({ page: 2, page_size: 20 }),
+    )
+
+    await user.click(screen.getByRole('button', { name: 'Previous' }))
+    expect(await screen.findByText(/Page 1 of 2 · 21 products/)).not.toBeNull()
+
+    await user.click(screen.getByRole('button', { name: 'Refresh recommendations' }))
+    await waitFor(() => expect(reorderApi.listReorderRecommendations).toHaveBeenCalledTimes(4))
+  })
+
+  it('shows reorder empty, error, and session-expiry states', async () => {
+    const user = userEvent.setup()
+    authApi.me.mockResolvedValue(identity('owner'))
+    reorderApi.listReorderRecommendations.mockResolvedValue(reorderPageFixture({ items: [] }))
+    renderApp('/app/reorder')
+    expect(await screen.findByText(/No recommendations yet/)).not.toBeNull()
+
+    reorderApi.listReorderRecommendations.mockRejectedValue(new ApiError(503, 'Temporary failure.'))
+    await user.click(screen.getByRole('button', { name: 'Refresh recommendations' }))
+    expect(await screen.findByText(/could not be loaded/)).not.toBeNull()
+
+    reorderApi.listReorderRecommendations.mockRejectedValue(new ApiError(401, 'Authentication is required.'))
+    await user.click(screen.getByRole('button', { name: 'Try again' }))
+    expect(await screen.findByText(/session has expired/)).not.toBeNull()
+  })
+
+  it('renders a product reorder detail from backend calculations', async () => {
+    authApi.me.mockResolvedValue(identity('staff'))
+    renderApp('/app/reorder/5')
+
+    expect(await screen.findByRole('heading', { name: 'Tea' })).not.toBeNull()
+    expect(screen.getByText('SKU SKU-5')).not.toBeNull()
+    expect(screen.getByText('Low stock')).not.toBeNull()
+    expect(screen.getByText('Suggested reorder quantity')).not.toBeNull()
+    expect(screen.getByText('37.000 kg')).not.toBeNull()
+    expect(screen.getByText('2026-12-01 14:01:59 UTC to 2026-12-11 14:01:59 UTC')).not.toBeNull()
+    expect(screen.getByRole('link', { name: 'View product' })).toHaveProperty(
+      'getAttribute',
+      expect.any(Function),
+    )
+    expect(screen.getByRole('link', { name: 'View product' }).getAttribute('href')).toBe('/app/inventory/products/5')
+    expect(reorderApi.getReorderRecommendation).toHaveBeenCalledWith('5', expect.anything())
+  })
+
+  it('marks a non-actionable reorder detail with its backend reason and no suggestion', async () => {
+    authApi.me.mockResolvedValue(identity('owner'))
+    reorderApi.getReorderRecommendation.mockResolvedValue(reorderItemFixture({
+      actionable: false,
+      reason: 'insufficient_history',
+      window_start: null, window_end: null, elapsed_tracking_days: '6',
+      total_sold_in_window: null, average_daily_demand: null,
+      calculated_reorder_point: null, effective_reorder_point: null,
+      target_stock_level: null, suggested_quantity: null,
+    }))
+    renderApp('/app/reorder/5')
+
+    expect(await screen.findByText('Non-actionable')).not.toBeNull()
+    expect(screen.getByText(/Insufficient tracking history \(14 days required\)/)).not.toBeNull()
+    expect(screen.getByText(/does not publish a suggested reorder quantity/)).not.toBeNull()
+    expect(screen.queryByText('37.000 kg')).toBeNull()
+  })
+
+  it('shows a reorder detail error state for a missing product', async () => {
+    authApi.me.mockResolvedValue(identity('owner'))
+    reorderApi.getReorderRecommendation.mockRejectedValue(new ApiError(404, 'Product not found.'))
+    renderApp('/app/reorder/999')
+
+    expect(await screen.findByRole('heading', { name: 'Recommendation unavailable' })).not.toBeNull()
+    expect(screen.getByText(/No product was found for this recommendation/)).not.toBeNull()
+    expect(screen.getByRole('button', { name: 'Try again' })).not.toBeNull()
+  })
+
+  it('aggregates dashboard metrics across backend pages without conflating classification and actionability', async () => {
+    authApi.me.mockResolvedValue(identity('owner'))
+    reorderApi.listReorderRecommendations.mockImplementation(async ({ page }) => {
+      if (page === 1) {
+        return reorderPageFixture({
+          items: [
+            reorderItemFixture({
+              product_id: 5, name: 'Tea', reason: 'out_of_stock', on_hand: '0.000',
+              suggested_quantity: '9.000',
+            }),
+            reorderItemFixture({
+              product_id: 6, name: 'Flour', reason: 'low_stock', on_hand: '10.000',
+              suggested_quantity: '2.000',
+            }),
+            reorderItemFixture({
+              product_id: 7, name: 'Rice', actionable: false, reason: 'insufficient_history',
+              window_start: null, window_end: null, elapsed_tracking_days: '6',
+              total_sold_in_window: null, average_daily_demand: null,
+              calculated_reorder_point: null, effective_reorder_point: null,
+              target_stock_level: null, suggested_quantity: null,
+            }),
+          ],
+          total: 5,
+          page: 1,
+          page_size: 100,
+          has_next: true,
+        })
+      }
+      return reorderPageFixture({
+        items: [
+          reorderItemFixture({
+            product_id: 8, name: 'Sugar', reason: 'healthy', on_hand: '2.000',
+            suggested_quantity: '0.000',
+          }),
+          reorderItemFixture({
+            product_id: 9, name: 'Salt', actionable: false, reason: 'tracking_not_activated',
+            window_start: null, window_end: null, elapsed_tracking_days: null,
+            total_sold_in_window: null, average_daily_demand: null,
+            calculated_reorder_point: null, effective_reorder_point: null,
+            target_stock_level: null, suggested_quantity: null,
+          }),
+        ],
+        total: 5,
+        page: 2,
+        page_size: 100,
+        has_next: false,
+      })
+    })
+    inventoryApi.listProducts.mockResolvedValue({
+      items: [], total: 5, page: 1, page_size: 1, total_pages: 5,
+      has_next: true, has_previous: false,
+    })
+    inventoryApi.listMovements.mockResolvedValue(movementPageFixture([{
+      id: 12,
+      product_id: 5,
+      movement_type: 'RECEIVE',
+      quantity: '5.000',
+      quantity_before: '0.000',
+      quantity_after: '5.000',
+      reason: null,
+      reference: null,
+      created_at: '2026-12-11T14:00:00',
+    }]))
+    renderApp('/app')
+
+    expect(await screen.findByRole('heading', { name: 'Inventory overview' })).not.toBeNull()
+    expect(await screen.findByText(/Figures calculated by StockWise as of 2026-12-11 14:01:59 UTC/)).not.toBeNull()
+
+    const metric = (label) => screen.getByText(label).closest('.metric-card').querySelector('.metric-value').textContent
+    expect(metric('Active products')).toBe('5')
+    expect(metric('Out of stock')).toBe('1')
+    expect(metric('Low stock')).toBe('1')
+    expect(metric('Healthy stock')).toBe('1')
+    expect(metric('Reorder attention')).toBe('2')
+    expect(metric('Non-actionable recommendations')).toBe('2')
+
+    expect(screen.getByText((_, node) => node?.tagName === 'LI' && node.textContent === 'kg: 12.000')).not.toBeNull()
+    expect(screen.getByText(/Insufficient tracking history: 1/)).not.toBeNull()
+    expect(screen.getByText(/Tracking not activated: 1/)).not.toBeNull()
+    expect(screen.getByRole('heading', { name: 'Recent stock movements' })).not.toBeNull()
+    expect(screen.getByText('RECEIVE')).not.toBeNull()
+    expect(screen.getByRole('link', { name: 'View reorder recommendations' })).not.toBeNull()
+    expect(screen.getByRole('link', { name: 'Open inventory' })).not.toBeNull()
+
+    expect(reorderApi.listReorderRecommendations.mock.calls[0][0]).toMatchObject({ page: 1, page_size: 100 })
+    expect(reorderApi.listReorderRecommendations).toHaveBeenCalledTimes(2)
+    expect(inventoryApi.listProducts).toHaveBeenCalledWith(
+      expect.objectContaining({ page: 1, page_size: 1, is_active: true }),
+    )
+    expect(inventoryApi.listMovements).toHaveBeenCalledWith(
+      expect.objectContaining({ page: 1, page_size: 5 }),
+    )
+  })
+
+  it('keeps low-stock classification separate from reorder actionability on the dashboard', async () => {
+    authApi.me.mockResolvedValue(identity('owner'))
+    reorderApi.listReorderRecommendations.mockResolvedValue(reorderPageFixture({
+      items: [
+        reorderItemFixture({
+          product_id: 7, name: 'Rice', actionable: false, reason: 'missing_configuration',
+          on_hand: '1.000',
+          window_start: null, window_end: null, elapsed_tracking_days: '20',
+          total_sold_in_window: '10.000', average_daily_demand: '0.5',
+          calculated_reorder_point: '2', effective_reorder_point: null,
+          target_stock_level: null, suggested_quantity: null,
+        }),
+      ],
+      total: 1,
+    }))
+    renderApp('/app')
+
+    await screen.findByRole('heading', { name: 'Inventory overview' })
+    const metric = (label) => screen.getByText(label).closest('.metric-card').querySelector('.metric-value').textContent
+    expect(metric('Low stock')).toBe('0')
+    expect(metric('Reorder attention')).toBe('0')
+    expect(metric('Non-actionable recommendations')).toBe('1')
+    expect(screen.getByText(/Reorder configuration incomplete: 1/)).not.toBeNull()
+    expect(screen.getByText(/No actionable tracked products yet/)).not.toBeNull()
+  })
+
+  it('shows the dashboard empty state and an error retry path', async () => {
+    const user = userEvent.setup()
+    authApi.me.mockResolvedValue(identity('owner'))
+    renderApp('/app')
+    expect(await screen.findByText(/No stock movements recorded/)).not.toBeNull()
+
+    reorderApi.listReorderRecommendations.mockRejectedValue(new ApiError(503, 'Temporary failure.'))
+    await user.click(screen.getByRole('button', { name: 'Refresh overview' }))
+    expect(await screen.findByText(/dashboard could not be loaded/)).not.toBeNull()
+    expect(screen.getByRole('button', { name: 'Try again' })).not.toBeNull()
+
+    reorderApi.listReorderRecommendations.mockResolvedValue(reorderPageFixture({ items: [] }))
+    await user.click(screen.getByRole('button', { name: 'Try again' }))
+    await waitFor(() => expect(reorderApi.listReorderRecommendations).toHaveBeenCalledTimes(3))
+    expect(await screen.findByText(/No stock movements recorded/)).not.toBeNull()
   })
 })

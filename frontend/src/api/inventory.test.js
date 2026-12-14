@@ -190,4 +190,65 @@ describe('inventoryApi', () => {
       .rejects.toMatchObject({ kind: 'network', status: null })
     expect(fetch).toHaveBeenCalledTimes(4)
   })
+
+  it('requests the shared movement-history page for dashboard recent activity', async () => {
+    const payload = {
+      items: [{
+        id: 12,
+        product_id: 9,
+        movement_type: 'RECEIVE',
+        quantity: '5.000',
+        quantity_before: '0.000',
+        quantity_after: '5.000',
+        reason: null,
+        reference: null,
+        created_at: '2026-12-11T14:00:00',
+      }],
+      total: 12,
+      page: 1,
+      page_size: MOVEMENT_PAGE_SIZE,
+      total_pages: 1,
+      has_next: false,
+      has_previous: false,
+    }
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(
+      response(payload),
+    ))
+
+    await expect(inventoryApi.listMovements({ page: 1, page_size: MOVEMENT_PAGE_SIZE }))
+      .resolves.toEqual(payload)
+    expect(fetch).toHaveBeenCalledWith(
+      `/api/v1/inventory/movements?page=1&page_size=${MOVEMENT_PAGE_SIZE}`,
+      expect.objectContaining({ method: 'GET', credentials: 'include' }),
+    )
+  })
+
+  it('posts owner tracking activation to the verified route with product decimals preserved', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      text: async () => '{"id":9,"sku":"SKU-9","cost_price":12.30,"selling_price":19.99,"reorder_level":null,"safety_stock":null,"lead_time_days":null,"tracking_started_at":"2026-12-11T09:00:00","tracking_activated_by_user_id":1}',
+    }))
+
+    await expect(inventoryApi.activateProductTracking(9)).resolves.toEqual({
+      id: 9,
+      sku: 'SKU-9',
+      cost_price: '12.30',
+      selling_price: '19.99',
+      reorder_level: null,
+      safety_stock: null,
+      lead_time_days: null,
+      tracking_started_at: '2026-12-11T09:00:00',
+      tracking_activated_by_user_id: 1,
+    })
+    expect(fetch).toHaveBeenCalledWith('/api/v1/products/9/tracking/activate', expect.objectContaining({
+      method: 'POST', credentials: 'include',
+    }))
+  })
+
+  it('treats tracking activation failures as ordinary request errors, not uncertain stock writes', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('offline')))
+    await expect(inventoryApi.activateProductTracking(9))
+      .rejects.toMatchObject({ kind: 'network', status: null })
+  })
 })

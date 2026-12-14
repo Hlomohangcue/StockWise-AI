@@ -1049,3 +1049,112 @@
     width: 100%;
   }
 }
+
+/* Stage B: tracking activation, reorder recommendations, dashboard */
+.tracking-panel {
+  margin: 1.25rem 0;
+  padding: 1rem 1.25rem;
+  background: #fff;
+  border: 1px solid #d8dee9;
+  border-radius: 12px;
+}
+.tracking-panel h2 {
+  margin: 0 0 0.35rem;
+  font-size: 1.05rem;
+}
+.tracking-status {
+  margin: 0 0 0.6rem;
+  color: #33404f;
+}
+.tracking-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  align-items: flex-start;
+}
+.tracking-note {
+  margin: 0.4rem 0 0;
+  color: #5b6a7a;
+  font-size: 0.85rem;
+}
+.dashboard-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 1rem;
+  margin: 1.25rem 0;
+}
+.metric-card {
+  background: #fff;
+  border: 1px solid #d8dee9;
+  border-radius: 12px;
+  padding: 1rem 1.1rem;
+}
+.metric-card .eyebrow {
+  margin: 0 0 0.35rem;
+}
+.metric-value {
+  margin: 0;
+  font-size: 1.9rem;
+  font-weight: 700;
+}
+.metric-card.is-alert .metric-value {
+  color: #b3261e;
+}
+.metric-card.is-warn .metric-value {
+  color: #8a5a00;
+}
+.metric-caption {
+  margin: 0.35rem 0 0;
+  color: #5b6a7a;
+  font-size: 0.82rem;
+}
+.dashboard-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin: 1rem 0 0.5rem;
+}
+.dashboard-section {
+  margin-top: 1.5rem;
+}
+.unit-totals-list {
+  list-style: none;
+  margin: 0.5rem 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+.reorder-status {
+  display: inline-block;
+  padding: 0.15rem 0.6rem;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+.reorder-status.is-out {
+  background: #f6c9c7;
+  color: #6e1a17;
+}
+.reorder-status.is-low {
+  background: #fdecea;
+  color: #8c1d18;
+}
+.reorder-status.is-healthy {
+  background: #e3f4e8;
+  color: #1d6b33;
+}
+.reorder-status.is-nonactionable {
+  background: #eceff4;
+  color: #41526b;
+}
+.reason-cell {
+  font-size: 0.86rem;
+  color: #4a5a6a;
+}
+.reorder-explanation {
+  margin-top: 1.5rem;
+}
+.product-thresholds-note {
+  margin: 0 0 0.75rem;
+}

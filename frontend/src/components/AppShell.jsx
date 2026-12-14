@@ -17,11 +17,6 @@ export default function AppShell() {
     }
   }
 
-  const roleLink =
-    user.role === 'owner'
-      ? { to: '/app/owner', label: 'Owner workspace' }
-      : { to: '/app/staff', label: 'Staff workspace' }
-
   return (
     <div className="app-layout">
       <header className="app-header">
@@ -50,7 +45,7 @@ export default function AppShell() {
           <NavLink to="/app" end>
             Overview
           </NavLink>
-          <NavLink to={roleLink.to}>{roleLink.label}</NavLink>
+          <NavLink to="/app/reorder">Reorder</NavLink>
           <NavLink to="/app/inventory">Inventory</NavLink>
           <NavLink to="/app/sales">Sales</NavLink>
         </nav>

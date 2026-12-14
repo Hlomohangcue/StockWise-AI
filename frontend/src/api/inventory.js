@@ -89,4 +89,19 @@ export const inventoryApi = {
       },
     )
   },
+
+  listMovements({ page = 1, page_size = MOVEMENT_PAGE_SIZE, signal } = {}) {
+    const query = new URLSearchParams({ page: String(page), page_size: String(page_size) })
+    return apiRequest(`/inventory/movements?${query.toString()}`, {
+      signal,
+      decimalFields: ['quantity', 'quantity_before', 'quantity_after'],
+    })
+  },
+
+  activateProductTracking(productId) {
+    return apiRequest(`/products/${encodeURIComponent(productId)}/tracking/activate`, {
+      method: 'POST',
+      decimalFields: ['cost_price', 'selling_price'],
+    })
+  },
 }

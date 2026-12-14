@@ -1,6 +1,6 @@
 # Deployment and Operations
 
-**Status:** Operational guidance for the current SQLite migration foundation and intended deployment. The configured linear migration chain currently ends at `0012_sale_idempotency_validation`, after `0011_sale_idempotency` and `0010_shared_owner_transfer_rate_limit`. No Docker/Compose configuration currently exists in the repository.
+**Status:** Operational guidance for the current SQLite migration foundation and production deployment. The configured linear migration chain in the working tree ends at `0013_product_tracking`. **Production database was last confirmed at `0012_sale_idempotency_validation`.** Migration `0013_product_tracking` has NOT yet been applied to production. The updated backend and frontend have NOT yet been deployed to production. Docker and Docker Compose configuration (`compose.yaml`, `backend/Dockerfile`, `frontend/Dockerfile`, `.dockerignore`) remains untracked local deployment configuration and is excluded from the Stage A and Stage B commits. It is running in the existing live deployment. The release sequence required before the new tracking and reorder functionality becomes live is documented below.
 
 ## Target topology
 
@@ -15,13 +15,21 @@ SQLite is the MVP database and a single-writer deployment assumption. Do not mou
 
 ## Current versus intended setup
 
+Verified backend configuration includes `DATABASE_URL`, default SQLite location `backend/data/stockwise.db`, a 10-second SQLite timeout, and per-connection foreign-key enablement in `backend/app/database.py`. `backend/requirements.txt` lists backend packages including Alembic. `frontend/package.json` provides Vite `dev`, `build`, `lint`, and `preview` scripts.
+
+Docker Compose deployment remains untracked (`compose.yaml`, `backend/Dockerfile`, `frontend/Dockerfile`) and is running in the live environment at `https://stockwise.slimeshustlers.com` using a persistent named SQLite volume (`stockwise_ai_sqlite_data_v1`). The existing deployment uses a Cloudflare Tunnel for HTTPS termination.
+
+The production database is at migration `0012_sale_idempotency_validation`. The working-tree migration chain continues through `0013_product_tracking`, which adds tracking activation columns and makes the three reorder threshold columns nullable. This migration has NOT been applied to production. The updated backend image (which implements the reorder engine and tracking activation endpoints) and updated frontend build (which surfaces these features) have NOT been deployed. Applying migration 0013 and releasing the updated images requires the controlled release sequence below.
+
+## Current versus intended setup (legacy note)
+
 Verified backend configuration includes `DATABASE_URL`, default SQLite location `backend/data/stockwise.db`, a 10-second SQLite timeout, and per-connection foreign-key enablement in `backend/app/database.py`. `backend/requirements.txt` lists backend packages, including Alembic. `frontend/package.json` provides Vite `dev`, `build`, `lint`, and `preview` scripts.
 
 No backend start command is documented in the existing README and no Docker files exist. Alembic is configured; see the migration commands below. Commit `77836314a72d73eef64f9ec69bed63642c8b54ce` establishes the current database and migration foundation. Do not infer that Docker deployment is available.
 
-## Phase 1 database operations
+The application does not create or migrate tables at startup. Alembic's configured migration chain is linear and currently ends at `0013_product_tracking` in the working tree. The production deployment is at `0012_sale_idempotency_validation`.
 
-The application does not create or migrate tables at startup. Alembic's configured migration chain is linear and currently ends at `0012_sale_idempotency_validation`:
+Working-tree migration chain:
 
 1. `0001_initial`
 2. `0002_scaled_integer_values`
@@ -35,10 +43,28 @@ The application does not create or migrate tables at startup. Alembic's configur
 10. `0010_shared_owner_transfer_rate_limit`
 11. `0011_sale_idempotency`
 12. `0012_sale_idempotency_validation`
+13. `0013_product_tracking` *(not yet applied to production)*
 
-For a fresh database, the explicit `fresh` command applies the full chain, including `0006_sale_actor_attribution`, its dependent `0007_product_unit_immutability`, `0008_inventory_movement_actor_required`, `0009_controlled_owner_transfer`, `0010_shared_owner_transfer_rate_limit`, `0011_sale_idempotency`, and `0012_sale_idempotency_validation`, to the current Alembic head; do not manually stop after revisions `0001` or `0002`. For an existing database, use only the documented validation/adoption or backed-up upgrade procedure supported for that database's exact baseline. Migration commands and safety rules are documented in [Database and Migration Design](DATABASE.md#implemented-phase-1-migration-operations).
+Migration `0013_product_tracking` adds `tracking_started_at` (DateTime, nullable) and `tracking_activated_by_user_id` (Integer, FK → `users.id` ON DELETE RESTRICT, nullable) to the `products` table, and makes `reorder_level`, `safety_stock`, and `lead_time_days` nullable (NULL = not configured; explicit zero remains a valid configuration). The migration uses `op.batch_alter_table` and explicitly re-creates the `trg_products_unit_immutable_after_inventory_history` trigger after the table recreation. It follows the existing forward-only policy (downgrade raises `RuntimeError`).
 
-For a fresh installation, choose and record the intended database path, then initialize it explicitly. The command refuses an existing database path and applies the full configured chain through `0012_sale_idempotency_validation`, after revisions `0006_sale_actor_attribution`, `0007_product_unit_immutability`, `0008_inventory_movement_actor_required`, `0009_controlled_owner_transfer`, `0010_shared_owner_transfer_rate_limit`, and `0011_sale_idempotency`:
+## Controlled production release sequence (required before 0013 and new images)
+
+This sequence must be authorized separately before execution.
+
+1. Create a verified backup of the production database using the guarded backup command.
+2. Confirm backup integrity (`python -m backend.app.db_migrations verify`).
+3. Stop the API container to release all SQLite writer connections.
+4. Apply migration `0013_product_tracking` to the production database using the guarded upgrade command.
+5. Verify the resulting revision (`python -m backend.app.db_migrations status`).
+6. Restart the API container with the updated backend image.
+7. Serve the updated frontend build.
+8. Perform smoke checks: `/health`, owner login, product details with tracking panel, reorder recommendation list, and dashboard.
+
+Do not execute these steps without separate authorization.
+
+## Fresh-database setup
+
+For a fresh installation, choose and record the intended database path, then initialize it explicitly. The command refuses an existing database path and applies the full configured chain through the current head (`0013_product_tracking`), through all prior revisions including `0012_sale_idempotency_validation`, `0011_sale_idempotency`, and all earlier migrations:
 
 ```powershell
 python -m backend.app.db_migrations fresh --database .\backend\data\stockwise.db --confirm-fresh
