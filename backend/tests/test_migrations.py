@@ -98,9 +98,238 @@ def test_fresh_database_is_created_by_alembic_baseline(tmp_path):
             "ownership_transfer_attempts",
             "alembic_version",
         }
+        product_columns = {
+            row[1]
+            for row in connection.execute("PRAGMA table_info(products)").fetchall()
+        }
+        assert {"tracking_started_at", "tracking_activated_by_user_id"} <= product_columns
         assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == (
-            "0012_sale_idempotency_validation",
+            "0013_product_tracking",
         )
+    verify_database_integrity(database)
+
+
+def test_canonical_sql_treats_quoted_identifiers_and_parenthesized_timestamp_defaults_as_equivalent():
+    batch_emitted = (
+        'CREATE TABLE "products" ('
+        '"id" INTEGER NOT NULL, '
+        '"sku" VARCHAR(100) NOT NULL, '
+        '"created_at" DATETIME DEFAULT (CURRENT_TIMESTAMP) NOT NULL, '
+        '"updated_at" DATETIME DEFAULT (CURRENT_TIMESTAMP) NOT NULL, '
+        'CONSTRAINT "uq_products_sku" UNIQUE ("sku"), '
+        'CONSTRAINT "ck_products_sku_nonempty" CHECK (length(trim("sku")) > 0), '
+        'PRIMARY KEY ("id"))'
+    )
+    handwritten = (
+        "CREATE TABLE products ("
+        "id INTEGER NOT NULL, "
+        "sku VARCHAR(100) NOT NULL, "
+        "created_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL, "
+        "updated_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL, "
+        "CONSTRAINT uq_products_sku UNIQUE (sku), "
+        "CONSTRAINT ck_products_sku_nonempty CHECK (length(trim(sku)) > 0), "
+        "PRIMARY KEY (id))"
+    )
+    assert _canonical_sql(batch_emitted) == _canonical_sql(handwritten)
+
+
+def test_canonical_sql_preserves_single_quoted_literals_inside_check_bodies():
+    base = (
+        "CREATE TABLE t (x INTEGER, "
+        "CONSTRAINT ck_t CHECK (typeof(x) = 'integer' AND x BETWEEN 0 AND 99))"
+    )
+    same = (
+        "CREATE TABLE t (x INTEGER, "
+        "CONSTRAINT ck_t CHECK (typeof(x) = 'integer' AND x BETWEEN 0 AND 99))"
+    )
+    assert _canonical_sql(base) == _canonical_sql(same)
+
+    different_literal = (
+        "CREATE TABLE t (x INTEGER, "
+        "CONSTRAINT ck_t CHECK (typeof(x) = 'text' AND x BETWEEN 0 AND 99))"
+    )
+    assert _canonical_sql(base) != _canonical_sql(different_literal)
+
+    different_bound = (
+        "CREATE TABLE t (x INTEGER, "
+        "CONSTRAINT ck_t CHECK (typeof(x) = 'integer' AND x BETWEEN 0 AND 98))"
+    )
+    assert _canonical_sql(base) != _canonical_sql(different_bound)
+
+
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [
+        # Nullability must remain meaningful.
+        (
+            "CREATE TABLE t (id INTEGER NOT NULL)",
+            "CREATE TABLE t (id INTEGER)",
+        ),
+        # Column types must remain meaningful.
+        (
+            "CREATE TABLE t (sku VARCHAR(100) NOT NULL)",
+            "CREATE TABLE t (sku TEXT NOT NULL)",
+        ),
+        # Column order must remain meaningful.
+        (
+            "CREATE TABLE t (id INTEGER, sku TEXT)",
+            "CREATE TABLE t (sku TEXT, id INTEGER)",
+        ),
+        # Foreign-key delete actions must remain meaningful.
+        (
+            "CREATE TABLE t (u INTEGER, CONSTRAINT fk_t FOREIGN KEY(u) REFERENCES users (id) ON DELETE RESTRICT)",
+            "CREATE TABLE t (u INTEGER, CONSTRAINT fk_t FOREIGN KEY(u) REFERENCES users (id) ON DELETE CASCADE)",
+        ),
+        # Referenced table must remain meaningful.
+        (
+            "CREATE TABLE t (u INTEGER, CONSTRAINT fk_t FOREIGN KEY(u) REFERENCES users (id) ON DELETE RESTRICT)",
+            "CREATE TABLE t (u INTEGER, CONSTRAINT fk_t FOREIGN KEY(u) REFERENCES roles (id) ON DELETE RESTRICT)",
+        ),
+        # Presence of a unique constraint must remain meaningful.
+        (
+            "CREATE TABLE t (id INTEGER, CONSTRAINT uq_t_sku UNIQUE (id))",
+            "CREATE TABLE t (id INTEGER)",
+        ),
+        # Literal server defaults other than CURRENT_TIMESTAMP stay meaningful.
+        (
+            "CREATE TABLE t (is_active BOOLEAN DEFAULT '1' NOT NULL)",
+            "CREATE TABLE t (is_active BOOLEAN DEFAULT 0 NOT NULL)",
+        ),
+        # Parenthesized defaults other than CURRENT_TIMESTAMP stay meaningful.
+        (
+            "CREATE TABLE t (n INTEGER DEFAULT (1 + 1))",
+            "CREATE TABLE t (n INTEGER DEFAULT (2))",
+        ),
+        # Additional CHECK constraints stay meaningful.
+        (
+            "CREATE TABLE t (id INTEGER, CONSTRAINT ck_extra CHECK (id > 0))",
+            "CREATE TABLE t (id INTEGER)",
+        ),
+    ],
+)
+def test_canonical_sql_keeps_materially_different_schemas_unequal(left, right):
+    assert _canonical_sql(left) != _canonical_sql(right)
+
+
+def test_migration_0013_preserves_product_values_adds_tracking_columns_and_keeps_unit_trigger(
+    tmp_path,
+):
+    database = tmp_path / "migration-0013-tracking.db"
+    assert_isolated(database)
+    _run_alembic(database, "upgrade", "0012_sale_idempotency_validation")
+
+    with sqlite3.connect(database) as connection:
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute(
+            "INSERT INTO users (email,password_hash,role,is_active,must_change_password) "
+            "VALUES ('owner@0013.test','$argon2id$owner','owner',1,0)"
+        )
+        connection.execute(
+            "INSERT INTO products "
+            "(sku,name,unit,cost_price_cents,selling_price_cents,reorder_level,safety_stock,lead_time_days) "
+            "VALUES ('TRK-1','Tracked candidate','kg',100,200,5,2,3)"
+        )
+        connection.execute(
+            "INSERT INTO products "
+            "(sku,name,unit,cost_price_cents,selling_price_cents,reorder_level,safety_stock,lead_time_days) "
+            "VALUES ('TRK-2','Zero thresholds','kg',100,200,0,0,0)"
+        )
+        connection.execute(
+            "INSERT INTO products "
+            "(sku,name,unit,cost_price_cents,selling_price_cents,reorder_level,safety_stock,lead_time_days) "
+            "VALUES ('TRK-3','No inventory history','kg',100,200,7,1,2)"
+        )
+        connection.execute(
+            "INSERT INTO inventory_balances (product_id,quantity_on_hand_milli) VALUES (1,1500)"
+        )
+        connection.execute(
+            "INSERT INTO inventory_balances (product_id,quantity_on_hand_milli) VALUES (2,0)"
+        )
+        before_products = connection.execute(
+            "SELECT id,sku,name,unit,cost_price_cents,selling_price_cents,"
+            "reorder_level,safety_stock,lead_time_days,is_active "
+            "FROM products ORDER BY id"
+        ).fetchall()
+        connection.commit()
+
+    _run_alembic(database, "upgrade", "0013_product_tracking")
+
+    with sqlite3.connect(database) as connection:
+        connection.execute("PRAGMA foreign_keys=ON")
+        columns = {
+            row[1]: row
+            for row in connection.execute("PRAGMA table_info(products)").fetchall()
+        }
+        for name in ("tracking_started_at", "tracking_activated_by_user_id"):
+            assert name in columns
+            assert columns[name][3] == 0  # nullable
+        for name in ("reorder_level", "safety_stock", "lead_time_days"):
+            assert columns[name][2].upper() == "INTEGER"
+            assert columns[name][3] == 0  # NOT NULL flag cleared by 0013
+        assert connection.execute(
+            "SELECT tracking_started_at, tracking_activated_by_user_id FROM products ORDER BY id"
+        ).fetchall() == [(None, None), (None, None), (None, None)]
+        assert connection.execute(
+            "SELECT id,sku,name,unit,cost_price_cents,selling_price_cents,"
+            "reorder_level,safety_stock,lead_time_days,is_active "
+            "FROM products ORDER BY id"
+        ).fetchall() == before_products
+        assert connection.execute(
+            "SELECT reorder_level,safety_stock,lead_time_days FROM products WHERE sku='TRK-2'"
+        ).fetchone() == (0, 0, 0)
+
+        tracking_fks = [
+            row
+            for row in connection.execute("PRAGMA foreign_key_list('products')").fetchall()
+            if row[3] == "tracking_activated_by_user_id"
+        ]
+        assert len(tracking_fks) == 1
+        assert tracking_fks[0][2] == "users"
+        assert tracking_fks[0][6] == "RESTRICT"
+
+        connection.execute(
+            "UPDATE products SET tracking_started_at='2026-01-01 00:00:00', "
+            "tracking_activated_by_user_id=1 WHERE sku='TRK-1'"
+        )
+        connection.execute(
+            "UPDATE products SET reorder_level=NULL, safety_stock=NULL, lead_time_days=NULL "
+            "WHERE sku='TRK-3'"
+        )
+        connection.commit()
+        assert connection.execute(
+            "SELECT tracking_started_at, tracking_activated_by_user_id FROM products WHERE sku='TRK-1'"
+        ).fetchone() == ("2026-01-01 00:00:00", 1)
+        assert connection.execute(
+            "SELECT reorder_level,safety_stock,lead_time_days FROM products WHERE sku='TRK-3'"
+        ).fetchone() == (None, None, None)
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+
+        trigger = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?",
+            ("trg_products_unit_immutable_after_inventory_history",),
+        ).fetchone()
+        assert trigger is not None
+
+        with pytest.raises(
+            sqlite3.IntegrityError,
+            match="product unit immutable after inventory history",
+        ):
+            connection.execute("UPDATE products SET unit='each' WHERE sku='TRK-1'")
+        connection.rollback()
+        with pytest.raises(
+            sqlite3.IntegrityError,
+            match="product unit immutable after inventory history",
+        ):
+            connection.execute("UPDATE products SET unit='each' WHERE sku='TRK-2'")
+        connection.rollback()
+
+        connection.execute("UPDATE products SET unit='each' WHERE sku='TRK-3'")
+        connection.execute("UPDATE products SET unit='kg' WHERE sku='TRK-1'")
+        connection.execute("UPDATE products SET name='Renamed tracked candidate' WHERE sku='TRK-1'")
+        assert connection.execute(
+            "SELECT unit,name FROM products WHERE sku='TRK-1'"
+        ).fetchone() == ("kg", "Renamed tracked candidate")
+
     verify_database_integrity(database)
 
 
@@ -390,7 +619,7 @@ def test_auth_foundation_migration_creates_constrained_user_and_session_tables(t
         assert "ix_auth_sessions_user_revoked" in indexes
         assert "ix_auth_sessions_expires_at" in indexes
         assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == (
-            "0012_sale_idempotency_validation",
+            "0013_product_tracking",
         )
 
 
@@ -647,7 +876,7 @@ def test_current_migration_head_refuses_downgrade(tmp_path):
     assert_isolated(database)
     upgrade_database_safely(database, confirm_upgrade=True)
 
-    with pytest.raises(RuntimeError, match="0012"):
+    with pytest.raises(RuntimeError, match="0013"):
         command.downgrade(_alembic_config(database), "0002_scaled_integer_values")
 
 

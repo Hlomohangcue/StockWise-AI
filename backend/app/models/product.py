@@ -8,6 +8,7 @@ from sqlalchemy import (
     CheckConstraint,
     DDL,
     DateTime,
+    ForeignKey,
     Integer,
     String,
     Text,
@@ -52,9 +53,9 @@ class Product(Base):
     unit: Mapped[str] = mapped_column(String(50), nullable=False)
     cost_price: Mapped[Decimal] = mapped_column("cost_price_cents", MoneyCents(), nullable=False)
     selling_price: Mapped[Decimal] = mapped_column("selling_price_cents", MoneyCents(), nullable=False)
-    reorder_level: Mapped[int] = mapped_column(Integer, nullable=False)
-    safety_stock: Mapped[int] = mapped_column(Integer, nullable=False)
-    lead_time_days: Mapped[int] = mapped_column(Integer, nullable=False)
+    reorder_level: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    safety_stock: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    lead_time_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="1", index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, server_default=func.current_timestamp())
     updated_at: Mapped[datetime] = mapped_column(
@@ -62,6 +63,18 @@ class Product(Base):
         nullable=False,
         server_default=func.current_timestamp(),
         onupdate=func.current_timestamp(),
+    )
+    # Tracking activation – NULL means tracking has not been activated yet.
+    # Both columns are set atomically by the activate_tracking service function;
+    # neither is set by product creation or any inventory/sales operation.
+    tracking_started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    tracking_activated_by_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey(
+            "users.id",
+            ondelete="RESTRICT",
+            name="fk_products_tracking_activated_by_user_id_users",
+        ),
+        nullable=True,
     )
 
 

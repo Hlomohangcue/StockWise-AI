@@ -693,3 +693,120 @@ def test_product_unit_change_wins_before_inventory_write_and_new_unit_is_used(
                 InventoryBalance.product_id == product["id"]
             )
         ) == Decimal("1.000")
+
+
+def _persisted_thresholds(test_database, product_id):
+    """Read the three threshold columns straight from the ORM for SQL-level assertions."""
+    with test_database() as session:
+        row = session.execute(
+            select(
+                Product.reorder_level,
+                Product.safety_stock,
+                Product.lead_time_days,
+            ).where(Product.id == product_id)
+        ).one()
+    return tuple(row)
+
+
+def test_patch_null_thresholds_persist_as_sql_null_and_preserve_other_fields(client, test_database):
+    created = create_product(
+        client, reorder_level=5, safety_stock=2, lead_time_days=3
+    ).json()
+    product_id = created["id"]
+
+    response = client.patch(
+        f"/api/v1/products/{product_id}",
+        json={"reorder_level": None, "safety_stock": None, "lead_time_days": None},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert (body["reorder_level"], body["safety_stock"], body["lead_time_days"]) == (None, None, None)
+    assert body["sku"] == created["sku"]
+    assert body["name"] == created["name"]
+    assert body["unit"] == created["unit"]
+    assert body["cost_price"] == created["cost_price"]
+    assert body["selling_price"] == created["selling_price"]
+    assert body["is_active"] == created["is_active"]
+    assert _persisted_thresholds(test_database, product_id) == (None, None, None)
+
+    detail = client.get(f"/api/v1/products/{product_id}").json()
+    assert (
+        detail["reorder_level"],
+        detail["safety_stock"],
+        detail["lead_time_days"],
+    ) == (None, None, None)
+
+
+def test_patch_zero_thresholds_persist_as_zero_and_not_null(client, test_database):
+    created = create_product(
+        client, reorder_level=7, safety_stock=4, lead_time_days=2
+    ).json()
+    product_id = created["id"]
+
+    response = client.patch(
+        f"/api/v1/products/{product_id}",
+        json={"reorder_level": 0, "safety_stock": 0, "lead_time_days": 0},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert (body["reorder_level"], body["safety_stock"], body["lead_time_days"]) == (0, 0, 0)
+    assert body["sku"] == created["sku"]
+    assert body["unit"] == created["unit"]
+    assert _persisted_thresholds(test_database, product_id) == (0, 0, 0)
+
+    detail = client.get(f"/api/v1/products/{product_id}").json()
+    assert (
+        detail["reorder_level"],
+        detail["safety_stock"],
+        detail["lead_time_days"],
+    ) == (0, 0, 0)
+
+
+def test_patch_partial_threshold_updates_leave_omitted_thresholds_unchanged(client, test_database):
+    created = create_product(
+        client, reorder_level=7, safety_stock=4, lead_time_days=2
+    ).json()
+    product_id = created["id"]
+
+    first = client.patch(
+        f"/api/v1/products/{product_id}", json={"safety_stock": 9}
+    ).json()
+    assert (first["reorder_level"], first["safety_stock"], first["lead_time_days"]) == (7, 9, 2)
+    assert _persisted_thresholds(test_database, product_id) == (7, 9, 2)
+
+    second = client.patch(
+        f"/api/v1/products/{product_id}", json={"reorder_level": None}
+    ).json()
+    assert (
+        second["reorder_level"],
+        second["safety_stock"],
+        second["lead_time_days"],
+    ) == (None, 9, 2)
+    assert _persisted_thresholds(test_database, product_id) == (None, 9, 2)
+
+
+@pytest.mark.parametrize("field", ["reorder_level", "safety_stock", "lead_time_days"])
+@pytest.mark.parametrize("value", [-1, "abc"])
+def test_patch_invalid_threshold_values_are_rejected_and_leave_data_unchanged(
+    client, test_database, field, value
+):
+    created = create_product(
+        client, reorder_level=6, safety_stock=3, lead_time_days=1
+    ).json()
+    product_id = created["id"]
+    before = _persisted_thresholds(test_database, product_id)
+
+    response = client.patch(
+        f"/api/v1/products/{product_id}", json={field: value}
+    )
+
+    assert response.status_code == 422
+    assert _persisted_thresholds(test_database, product_id) == before
+    detail = client.get(f"/api/v1/products/{product_id}").json()
+    assert (
+        detail["reorder_level"],
+        detail["safety_stock"],
+        detail["lead_time_days"],
+    ) == (6, 3, 1)

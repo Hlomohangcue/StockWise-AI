@@ -12,6 +12,7 @@ from backend.app.services.products import (
     ProductNotFoundError,
     ProductUnitImmutableError,
     ProductUpdateBusyError,
+    activate_tracking,
     create_product,
     deactivate_product,
     get_product,
@@ -105,5 +106,23 @@ def deactivate_product_endpoint(
 ) -> ProductResponse:
     try:
         return deactivate_product(session, product_id)
+    except ProductNotFoundError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found.")
+
+
+@router.post("/{product_id}/tracking/activate", response_model=ProductResponse)
+def activate_tracking_endpoint(
+    product_id: int,
+    principal: AuthenticatedPrincipal = Depends(require_owner_mutation_principal),
+    session: Session = Depends(get_db),
+) -> ProductResponse:
+    """Idempotently activate demand tracking for a product.
+
+    Returns HTTP 200 whether this is the first activation or a replay.
+    The server supplies the UTC timestamp and actor; client-supplied values
+    are not accepted.
+    """
+    try:
+        return activate_tracking(session, product_id, actor_user_id=principal.user_id)
     except ProductNotFoundError:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Product not found.")

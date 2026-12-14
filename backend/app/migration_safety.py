@@ -56,9 +56,72 @@ class SchemaValidationResult:
     foreign_key_count: int
 
 
+_IDENTIFIER_LIKE = re.compile(r"^[^\"',()\s]+$")
+
+
+def _strip_identifier_quotes(sql: str) -> str:
+    """Drop SQLite double-quoted identifier quoting outside string literals.
+
+    Single-quoted string literals (CHECK bodies, text defaults) are copied
+    verbatim, including doubled-quote escapes, so their contents never
+    participate in identifier unquoting. A double-quoted span is unquoted only
+    when its contents form an identifier-like token; any other quoted span is
+    preserved so unusual expressions are never silently rewritten.
+    """
+    parts: list[str] = []
+    index = 0
+    length = len(sql)
+    while index < length:
+        char = sql[index]
+        if char == "'":
+            end = index + 1
+            while end < length:
+                if sql[end] == "'":
+                    if end + 1 < length and sql[end + 1] == "'":
+                        end += 2
+                        continue
+                    end += 1
+                    break
+                end += 1
+            parts.append(sql[index:end])
+            index = end
+            continue
+        if char == '"':
+            closing = sql.find('"', index + 1)
+            if closing != -1 and _IDENTIFIER_LIKE.match(sql[index + 1 : closing]):
+                parts.append(sql[index + 1 : closing])
+                index = closing + 1
+                continue
+        parts.append(char)
+        index += 1
+    return "".join(parts)
+
+
 def _canonical_sql(value: str) -> str:
-    """Normalize formatting and table-constraint order, retaining SQL meaning."""
+    """Normalize formatting and table-constraint order, retaining SQL meaning.
+
+    Two semantically equivalent SQLite spellings are also normalized so that
+    schema produced by handwritten migration DDL compares equal to schema
+    emitted by SQLAlchemy/Alembic batch operations:
+
+    * Double-quoted identifier spelling: ``"products"`` and ``products`` name
+      the same object, and so do quoted column/constraint identifiers. Quotes
+      are dropped only for identifier-like tokens outside string literals.
+    * Parenthesized ``CURRENT_TIMESTAMP`` server defaults: SQLite stores both
+      ``DEFAULT CURRENT_TIMESTAMP`` and ``DEFAULT (CURRENT_TIMESTAMP)`` with
+      identical runtime behaviour.
+
+    Nothing else is normalized: column order and types, nullability, foreign
+    keys and their ON DELETE actions, CHECK bodies, unique constraints, and
+    any other literal server defaults must match exactly.
+    """
     sql = re.sub(r"\s+", " ", value).strip().rstrip(";").casefold()
+    sql = _strip_identifier_quotes(sql)
+    sql = re.sub(
+        r"default\s*\(\s*current_timestamp\s*\)",
+        "default current_timestamp",
+        sql,
+    )
     if not sql.startswith("create table "):
         return sql
 

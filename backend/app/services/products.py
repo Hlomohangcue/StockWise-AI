@@ -1,15 +1,17 @@
 """Product persistence operations and domain errors."""
 
+from datetime import datetime, timezone
 from math import ceil
 
 import sqlite3
 
-from sqlalchemy import exists, func, select
+from sqlalchemy import exists, func, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from backend.app.models import InventoryBalance, Product, StockMovement
 from backend.app.schemas.product import ProductCreate, ProductUpdate
+from backend.app.services.inventory import run_inventory_write_transaction
 
 
 class DuplicateSKUError(Exception):
@@ -126,5 +128,60 @@ def deactivate_product(session: Session, product_id: int) -> Product:
     product = get_product(session, product_id)
     product.is_active = False
     session.commit()
+    session.refresh(product)
+    return product
+
+
+def activate_tracking(
+    session: Session,
+    product_id: int,
+    *,
+    actor_user_id: int,
+    now: datetime | None = None,
+) -> Product:
+    """Activate inventory tracking for a product atomically and idempotently.
+
+    The first activation runs inside the shared serialized SQLite write
+    transaction (``BEGIN IMMEDIATE``) and persists the server-supplied UTC
+    timestamp and actor through a conditional UPDATE guarded by
+    ``tracking_started_at IS NULL``. Concurrent first activations therefore
+    cannot overwrite the winning timestamp or actor: the serialized writer
+    plus the NULL-guard make the persisted pair atomic at the database level.
+    Any later call — including one that raced and lost — observes the
+    committed timestamp and returns the product unchanged, so the original
+    attribution is never rewritten. Owner-only authorization, the HTTP 200
+    replay contract, and the response schema are unchanged.
+    """
+    activated_at = now or datetime.now(timezone.utc).replace(tzinfo=None)
+
+    # SQLAlchemy autobegin can leave a read-only transaction open on this
+    # session (for example after lazy attribute refresh following an earlier
+    # commit). Discard that snapshot so the serialized writer below is the
+    # first statement of the transaction, preserving begin-first ordering.
+    if session.in_transaction():
+        session.rollback()
+
+    def operation() -> Product:
+        product = session.get(Product, product_id)
+        if product is None:
+            raise ProductNotFoundError
+        if product.tracking_started_at is not None:
+            # Idempotent replay: never touch the original activation record.
+            return product
+        session.execute(
+            update(Product)
+            .where(Product.id == product_id, Product.tracking_started_at.is_(None))
+            .values(
+                tracking_started_at=activated_at,
+                tracking_activated_by_user_id=actor_user_id,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        # Reload the row so the returned instance reflects the committed pair
+        # regardless of the in-memory identity map state.
+        session.expire(product, ["tracking_started_at", "tracking_activated_by_user_id"])
+        return product
+
+    product = run_inventory_write_transaction(session, operation)
     session.refresh(product)
     return product

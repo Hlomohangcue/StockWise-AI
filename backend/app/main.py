@@ -10,6 +10,7 @@ from backend.app.api.v1.inventory import router as inventory_router
 from backend.app.api.v1.sales import router as sales_router
 from backend.app.api.v1.auth import router as auth_router
 from backend.app.api.v1.users import router as users_router
+from backend.app.api.v1.reorder import router as reorder_router
 
 
 app = FastAPI(
@@ -22,6 +23,7 @@ app.include_router(inventory_router, prefix="/api/v1")
 app.include_router(sales_router, prefix="/api/v1")
 app.include_router(auth_router, prefix="/api/v1")
 app.include_router(users_router, prefix="/api/v1")
+app.include_router(reorder_router, prefix="/api/v1")
 
 
 @app.exception_handler(RequestValidationError)
