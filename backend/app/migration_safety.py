@@ -6,7 +6,7 @@ backup, and an explicit operator confirmation.
 """
 
 from __future__ import annotations
-
+import ctypes
 import hashlib
 import os
 import re
@@ -48,6 +48,10 @@ class AdoptionRecoveryError(MigrationSafetyError):
     """Raised when adoption failed and automatic restoration also failed."""
 
 
+class PublicationRecoveryError(MigrationSafetyError):
+    """Raised when publication failed and automatic recovery could not be verified."""
+
+
 @dataclass(frozen=True)
 class SchemaValidationResult:
     database_path: Path
@@ -55,9 +59,7 @@ class SchemaValidationResult:
     schema_object_count: int
     foreign_key_count: int
 
-
 _IDENTIFIER_LIKE = re.compile(r"^[^\"',()\s]+$")
-
 
 def _strip_identifier_quotes(sql: str) -> str:
     """Drop SQLite double-quoted identifier quoting outside string literals.
@@ -393,10 +395,44 @@ def _copy_database(source: Path, destination: Path) -> Path:
 def _stage_path(destination: Path) -> Path:
     return destination.with_name(f".{destination.name}.stockwise-stage-{uuid.uuid4().hex}.db")
 
+def _replace_existing_file(source: Path, destination: Path) -> None:
+    """Atomically replace an existing file using the platform's native API."""
+    if os.name != "nt":
+        os.replace(source, destination)
+        return
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    replace_file = kernel32.ReplaceFileW
+    replace_file.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_wchar_p,
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    replace_file.restype = ctypes.c_int
+
+    succeeded = replace_file(
+        str(destination),
+        str(source),
+        None,
+        0,
+        None,
+        None,
+    )
+
+    if not succeeded:
+        error_code = ctypes.get_last_error()
+        raise OSError(
+            error_code,
+            ctypes.FormatError(error_code),
+            str(destination),
+        )
+
 
 def _rollback_path(destination: Path) -> Path:
     return destination.with_name(f".{destination.name}.stockwise-rollback-{uuid.uuid4().hex}.db")
-
 
 def _file_digest(path: Path) -> str:
     digest = hashlib.sha256()
@@ -404,7 +440,6 @@ def _file_digest(path: Path) -> str:
         for block in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
-
 
 def _create_exact_rollback_copy(source: Path, destination: Path) -> Path:
     """Keep an exclusive byte-for-byte source copy beside the publication path."""
@@ -421,9 +456,152 @@ def _create_exact_rollback_copy(source: Path, destination: Path) -> Path:
         return destination
     except Exception:
         destination.unlink(missing_ok=True)
-        raise
+        raise 
+def _publish_with_recovery(
+    staged: Path,
+    destination: Path,
+    *,
+    original_existed: bool,
+    original_digest: str | None,
+) -> None:
+    """Publish a staged database and recover the exact original on failure.
 
+    For existing destinations, retain the exact rollback artifact until the
+    published database has passed final integrity verification. If recovery
+    fails, preserve that artifact and report its path.
+    """
+    published_digest = _file_digest(staged)
+    created_destination = False
 
+    if original_existed:
+        if original_digest is None or not destination.is_file():
+            raise MigrationSafetyError(
+                "Original database disappeared before publication; operation cancelled."
+            )
+        if _file_digest(destination) != original_digest:
+            raise MigrationSafetyError(
+                "Original database changed before publication; operation cancelled."
+            )
+        rollback = _rollback_path(destination)
+        _create_exact_rollback_copy(destination, rollback)
+        if _file_digest(destination) != original_digest:
+            rollback.unlink(missing_ok=True)
+            raise MigrationSafetyError(
+                "Original database changed while its rollback copy was being created; "
+                "publication was cancelled."
+            )
+    else:
+        if destination.exists():
+            raise MigrationSafetyError(
+                "Destination appeared before fresh database publication; operation cancelled."
+            )
+        rollback = None
+
+    try:
+        if original_existed:
+            os.replace(staged, destination)
+        else:
+            os.link(staged, destination)
+            created_destination = True
+
+        verify_database_integrity(destination)
+
+    except Exception as publication_error:
+        if not original_existed:
+            try:
+                if created_destination and destination.exists():
+                    if not staged.exists() or not os.path.samefile(staged, destination):
+                        raise BackupError(
+                            "Published fresh database is no longer the file created by this operation; "
+                            "refusing to remove it."
+                        )
+                    if _file_digest(destination) != published_digest:
+                        raise BackupError(
+                            "Published fresh database changed unexpectedly; refusing to remove it."
+                        )
+                    destination.unlink()
+
+                if created_destination and destination.exists():
+                    raise BackupError("Fresh database removal could not be verified.")
+            except Exception as recovery_error:
+                raise PublicationRecoveryError(
+                    "Fresh database publication failed and cleanup could not be verified: "
+                    f"{recovery_error}"
+                ) from publication_error
+            raise
+
+        assert rollback is not None
+        recovery_stage = _stage_path(destination)
+
+        try:
+            if not rollback.is_file() or _file_digest(rollback) != original_digest:
+                raise BackupError("Exact rollback artifact is missing or has changed.")
+
+            descriptor = os.open(
+                recovery_stage,
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                0o600,
+            )
+            os.close(descriptor)
+            shutil.copyfile(rollback, recovery_stage)
+
+            with recovery_stage.open("r+b") as recovered:
+                recovered.flush()
+                os.fsync(recovered.fileno())
+
+            if _file_digest(recovery_stage) != original_digest:
+                raise BackupError("Recovery staging copy failed exact digest verification.")
+
+            verify_database_integrity(recovery_stage)
+            _replace_existing_file(recovery_stage, destination)
+
+            if _file_digest(destination) != original_digest:
+                raise BackupError("Restored database does not match the original byte-for-byte.")
+
+            verify_database_integrity(destination)
+        except Exception as recovery_error:
+            raise PublicationRecoveryError(
+                "Database publication failed and automatic recovery could not be verified. "
+                f"Preserve exact rollback copy at {rollback}. "
+                f"Recovery error: {recovery_error}"
+            ) from publication_error
+        finally:
+            try:
+                recovery_stage.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        try:
+            rollback.unlink()
+        except OSError as cleanup_error:
+            raise PublicationRecoveryError(
+                "Original database was restored and verified, but the rollback artifact "
+                f"could not be removed. Preserve it at {rollback}. Error: {cleanup_error}"
+            ) from publication_error
+
+        raise MigrationSafetyError(
+            "Database publication failed; original database was restored byte-for-byte "
+            "and integrity-checked."
+        ) from publication_error
+        
+    if not original_existed:
+        try:
+            staged.unlink()
+        except OSError as exc:
+            raise PublicationRecoveryError(
+                "Fresh database was published and verified, but the staging link "
+                f"could not be removed: {staged}. Error: {exc}"
+            ) from exc
+
+    if rollback is not None:
+        try:
+            rollback.unlink()
+        except OSError as exc:
+            raise PublicationRecoveryError(
+                "Database publication passed final verification, but its exact rollback "
+                f"copy could not be removed. Preserve it at {rollback}."
+            ) from exc
+           
 def _assert_no_sqlite_sidecars(source: Path) -> None:
     sidecars = [Path(str(source) + suffix) for suffix in ("-wal", "-shm", "-journal")]
     present = [str(path) for path in sidecars if path.exists()]
@@ -431,9 +609,7 @@ def _assert_no_sqlite_sidecars(source: Path) -> None:
         raise MigrationSafetyError(
             "Stop application/database writers and resolve SQLite sidecar files before adoption: "
             + ", ".join(present)
-        )
-
-
+        )  
 def _publish_adoption_with_recovery(
     staged: Path,
     source: Path,
@@ -476,10 +652,8 @@ def _publish_adoption_with_recovery(
             f"could not be removed. The adopted database is active; preserve rollback copy at {rollback}."
         ) from exc
 
-
 def _sqlite_url(path: Path) -> str:
     return f"sqlite:///{path.resolve().as_posix()}"
-
 
 def _alembic_config(database_path: Path):
     from alembic.config import Config
@@ -492,7 +666,6 @@ def _alembic_config(database_path: Path):
     config.attributes["stockwise_guarded_operation"] = True
     return config
 
-
 def _run_alembic(database_path: Path, action: str, revision: str) -> None:
     from alembic import command
 
@@ -501,7 +674,6 @@ def _run_alembic(database_path: Path, action: str, revision: str) -> None:
         command.stamp(config, revision)
     else:
         command.upgrade(config, revision)
-
 
 def _verify_adopted_baseline(database_path: Path) -> None:
     with closing(_readonly_connection(database_path)) as connection:
@@ -524,7 +696,6 @@ def _verify_adopted_baseline(database_path: Path) -> None:
                 f"{[(name, expected[name], actual[name]) for name in changed]!r}."
             )
     verify_database_integrity(database_path)
-
 
 def _verify_database_at_head(database_path: Path) -> None:
     from alembic.config import Config
@@ -550,7 +721,6 @@ def _verify_database_at_head(database_path: Path) -> None:
                 f"missing={missing}, unexpected={unexpected}, changed={changed}."
             )
     verify_database_integrity(database_path)
-
 
 def adopt_existing_database(
     database_path: str | Path,
@@ -585,7 +755,6 @@ def adopt_existing_database(
         staged.unlink(missing_ok=True)
         raise
 
-
 def _versioned_database(path: Path) -> bool:
     with closing(_readonly_connection(path)) as connection:
         exists = connection.execute(
@@ -597,7 +766,6 @@ def _versioned_database(path: Path) -> bool:
         if not revisions:
             raise IncompatibleDatabaseVersionError("Alembic version table is empty.")
     return True
-
 
 def upgrade_database_safely(
     database_path: str | Path,
@@ -617,6 +785,7 @@ def upgrade_database_safely(
         raise MigrationSafetyError("Explicit confirm_upgrade=True is required.")
     destination = Path(database_path).resolve()
     existed = destination.exists()
+    original_digest = _file_digest(destination) if existed else None
     backup: Path | None = None
     if existed:
         if not _versioned_database(destination):
@@ -626,6 +795,11 @@ def upgrade_database_safely(
         if backup_path is None:
             raise BackupError("A separate backup path is required before upgrading an existing database.")
         backup = create_verified_backup(destination, backup_path)
+        if _file_digest(destination) != original_digest:
+            raise MigrationSafetyError(
+                "Original database changed while its safety backup was being created; "
+                "upgrade was cancelled."
+            )
     else:
         destination.parent.mkdir(parents=True, exist_ok=True)
 
@@ -638,13 +812,16 @@ def upgrade_database_safely(
         runner = upgrade_runner or (lambda path, rev: _run_alembic(path, "upgrade", rev))
         runner(staged, revision)
         _verify_database_at_head(staged)
-        os.replace(staged, destination)
-        verify_database_integrity(destination)
+        _publish_with_recovery(
+            staged,
+            destination,
+            original_existed=existed,
+            original_digest=original_digest,
+        )
         return backup
     except Exception:
         staged.unlink(missing_ok=True)
         raise
-
 
 def restore_database(
     backup_path: str | Path,
@@ -660,20 +837,32 @@ def restore_database(
     if backup == destination:
         raise BackupError("Restore source and destination must be different files.")
 
+    destination_existed = destination.exists()
+    original_digest = _file_digest(destination) if destination_existed else None
+
     safety_backup: Path | None = None
-    if destination.exists():
+    if destination_existed:
         if not confirm_replace:
             raise BackupError("Destination exists; explicit confirm_replace=True is required.")
         if safety_backup_path is None:
             raise BackupError("A separate safety backup is required before replacing an existing database.")
         safety_backup = create_verified_backup(destination, safety_backup_path)
+        if _file_digest(destination) != original_digest:
+            raise MigrationSafetyError(
+                "Original database changed while its safety backup was being created; "
+                "restore was cancelled."
+            )
 
     destination.parent.mkdir(parents=True, exist_ok=True)
     staged = _stage_path(destination)
     try:
         _copy_database(backup, staged)
-        os.replace(staged, destination)
-        verify_database_integrity(destination)
+        _publish_with_recovery(
+            staged,
+            destination,
+            original_existed=destination_existed,
+            original_digest=original_digest,
+        )
         return safety_backup
     except Exception:
         staged.unlink(missing_ok=True)

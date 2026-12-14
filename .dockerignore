@@ -1,0 +1,73 @@
+# Git metadata and local agent/editor state
+.git
+.git/**
+**/.git
+**/.git/**
+.claude/
+.copilot/
+.vscode/
+.idea/
+
+# Environment files, credentials, certificates, and Cloudflare state
+.env
+.env.*
+**/.env
+**/.env.*
+.cloudflared/
+**/.cloudflared/
+**/*credential*.json
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/*.crt
+
+# Local SQLite databases and database sidecars
+backend/data/
+**/*.db
+**/*.db-*
+**/*.sqlite
+**/*.sqlite3
+**/*.sqlite-*
+
+# Python virtual environments, bytecode, and caches
+.venv/
+venv/
+**/.venv/
+**/venv/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+**/*.py[cod]
+.pytest_cache/
+**/.pytest_cache/
+.mypy_cache/
+**/.mypy_cache/
+.ruff_cache/
+**/.ruff_cache/
+.tox/
+**/.tox/
+
+# Node dependencies and generated frontend output
+node_modules/
+**/node_modules/
+dist/
+**/dist/
+coverage/
+**/coverage/
+frontend/.tsupgrader/
+
+# Temporary files, test output, and local logs
+.cache/
+**/.cache/
+.coverage
+.coverage.*
+*.log
+**/*.log
+*.tmp
+*.temp
+*.swp
+*.bak
+logs/
+**/logs/
+.DS_Store

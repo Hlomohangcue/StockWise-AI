@@ -19,6 +19,7 @@ from backend.app.migration_safety import (
     BackupError,
     IncompatibleDatabaseVersionError,
     MigrationSafetyError,
+    PublicationRecoveryError,
     SchemaValidationError,
     _expected_baseline_objects,
     _run_alembic,
@@ -497,7 +498,6 @@ def test_sale_idempotency_migration_preserves_history_and_enforces_unique_keys(t
 
     verify_database_integrity(database)
 
-
 def test_migration_schema_matches_model_schema_objects(tmp_path):
     migrated = tmp_path / "migrated.db"
     assert_isolated(migrated)
@@ -594,7 +594,6 @@ def test_product_unit_immutability_migration_preserves_history_and_installs_trig
             "SELECT unit,name FROM products WHERE id=2"
         ).fetchone() == ("kg", "Renamed product")
 
-
 def test_auth_foundation_migration_creates_constrained_user_and_session_tables(tmp_path):
     database = tmp_path / "auth-foundation.db"
     assert_isolated(database)
@@ -621,7 +620,6 @@ def test_auth_foundation_migration_creates_constrained_user_and_session_tables(t
         assert connection.execute("SELECT version_num FROM alembic_version").fetchone() == (
             "0013_product_tracking",
         )
-
 
 def test_owner_transfer_migration_preserves_accounts_and_creates_immutable_audit(tmp_path):
     database = tmp_path / "owner-transfer-audit.db"
@@ -718,7 +716,6 @@ def test_owner_transfer_migration_preserves_accounts_and_creates_immutable_audit
             "0008_inventory_movement_actor_required",
         )
 
-
 def test_shared_owner_transfer_rate_limit_migration_preserves_data_and_refuses_downgrade(
     tmp_path,
 ):
@@ -788,7 +785,6 @@ def test_shared_owner_transfer_rate_limit_migration_preserves_data_and_refuses_d
 
     with pytest.raises(RuntimeError, match="0010"):
         command.downgrade(_alembic_config(database), "0009_controlled_owner_transfer")
-
 
 def test_staff_lifecycle_migration_defaults_existing_accounts_and_refuses_downgrade(tmp_path):
     from alembic import command
@@ -1154,7 +1150,6 @@ def compatible_unversioned_fixture(path: Path) -> Path:
         engine.dispose()
     return path
 
-
 def versioned_baseline_fixture(path: Path, *, cost_price="1.25") -> Path:
     assert_isolated(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1400,7 +1395,156 @@ def test_recovery_failure_retains_exact_rollback_copy_and_reports_its_path(tmp_p
     assert digest(rollback_files[0]) == original_hash
     assert str(rollback_files[0]) in str(error.value)
     verify_database_integrity(rollback_files[0])
+    
 
+def test_publication_verification_failure_restores_original_exactly(tmp_path, monkeypatch):
+    database = tmp_path / "publication-recovery.db"
+    staged = tmp_path / ".publication-stage.db"
+    assert_isolated(database)
+    assert_isolated(staged)
+
+    with sqlite3.connect(database) as connection:
+        connection.execute("CREATE TABLE original_data (value TEXT)")
+        connection.execute("INSERT INTO original_data VALUES ('original')")
+    connection.close()
+    with sqlite3.connect(staged) as connection:
+        connection.execute("CREATE TABLE replacement_data (value TEXT)")
+        connection.execute("INSERT INTO replacement_data VALUES ('replacement')")
+    connection.close()
+
+    original_hash = digest(database)
+    real_verify = migration_safety.verify_database_integrity
+    failed = False
+
+    def fail_first_published_verification(path):
+        nonlocal failed
+        if path.resolve() == database.resolve() and not failed:
+            failed = True
+            raise BackupError("injected post-publication verification failure")
+        return real_verify(path)
+
+    monkeypatch.setattr(
+        migration_safety,
+        "verify_database_integrity",
+        fail_first_published_verification,
+    )
+
+    with pytest.raises(MigrationSafetyError, match="restored byte-for-byte"):
+        migration_safety._publish_with_recovery(
+            staged,
+            database,
+            original_existed=True,
+            original_digest=original_hash,
+        )
+
+    assert failed
+    assert digest(database) == original_hash
+    verify_database_integrity(database)
+    assert not list(database.parent.glob(".*.stockwise-rollback-*.db"))
+    assert not list(database.parent.glob(".*.stockwise-stage-*.db"))
+
+
+def test_publication_recovery_failure_retains_exact_rollback_copy(tmp_path, monkeypatch):
+    database = tmp_path / "publication-recovery-failure.db"
+    staged = tmp_path / ".publication-stage.db"
+    assert_isolated(database)
+    assert_isolated(staged)
+
+    with sqlite3.connect(database) as connection:
+        connection.execute("CREATE TABLE original_data (value TEXT)")
+        connection.execute("INSERT INTO original_data VALUES ('original')")
+    connection.close()
+    with sqlite3.connect(staged) as connection:
+        connection.execute("CREATE TABLE replacement_data (value TEXT)")
+        connection.execute("INSERT INTO replacement_data VALUES ('replacement')")
+    connection.close()
+
+    original_hash = digest(database)
+    real_verify = migration_safety.verify_database_integrity
+    real_replace = migration_safety._replace_existing_file
+    verification_failed = False
+    replace_calls = 0
+
+    def fail_published_verification(path):
+        nonlocal verification_failed
+        if path.resolve() == database.resolve() and not verification_failed:
+            verification_failed = True
+            raise BackupError("injected post-publication verification failure")
+        return real_verify(path)
+
+    def fail_recovery_replace(source, destination):
+        nonlocal replace_calls
+        replace_calls += 1
+        raise OSError("injected recovery replacement failure")
+
+    monkeypatch.setattr(
+        migration_safety,
+        "verify_database_integrity",
+        fail_published_verification,
+    )
+    
+    monkeypatch.setattr(
+        migration_safety,
+        "_replace_existing_file",
+        fail_recovery_replace,
+    )
+
+    with pytest.raises(PublicationRecoveryError, match="Preserve exact rollback copy") as error:
+        migration_safety._publish_with_recovery(
+            staged,
+            database,
+            original_existed=True,
+            original_digest=original_hash,
+        )
+
+    rollback_files = list(database.parent.glob(".*.stockwise-rollback-*.db"))
+    assert len(rollback_files) == 1
+    assert digest(rollback_files[0]) == original_hash
+    assert str(rollback_files[0]) in str(error.value)
+    verify_database_integrity(rollback_files[0])
+    assert not list(database.parent.glob(".*.stockwise-stage-*.db"))
+
+
+def test_fresh_publication_verification_failure_removes_only_created_destination(
+    tmp_path, monkeypatch
+):
+    database = tmp_path / "fresh-publication.db"
+    staged = tmp_path / ".fresh-publication-stage.db"
+    assert_isolated(database)
+    assert_isolated(staged)
+
+    with sqlite3.connect(staged) as connection:
+        connection.execute("CREATE TABLE staged_data (value TEXT)")
+        connection.execute("INSERT INTO staged_data VALUES ('staged')")
+
+    real_verify = migration_safety.verify_database_integrity
+    failed = False
+
+    def fail_first_published_verification(path):
+        nonlocal failed
+        if path.resolve() == database.resolve() and not failed:
+            failed = True
+            raise BackupError("injected fresh publication verification failure")
+        return real_verify(path)
+
+    monkeypatch.setattr(
+        migration_safety,
+        "verify_database_integrity",
+        fail_first_published_verification,
+    )
+
+    with pytest.raises(BackupError, match="fresh publication verification failure"):
+        migration_safety._publish_with_recovery(
+            staged,
+            database,
+            original_existed=False,
+            original_digest=None,
+        )
+
+    assert failed
+    assert not database.exists()
+    assert staged.is_file()
+    verify_database_integrity(staged)
 
 def test_existing_schema_with_missing_table_is_rejected(tmp_path):
     database = compatible_unversioned_fixture(tmp_path / "missing-table.db")

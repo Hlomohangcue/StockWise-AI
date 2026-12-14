@@ -1,0 +1,76 @@
+name: stockwise-ai
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    command:
+      - python
+      - -m
+      - uvicorn
+      - backend.app.main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --workers
+      - "1"
+      - --proxy-headers
+      - --forwarded-allow-ips
+      - "${STOCKWISE_WEB_IPV4:?Set the fixed web proxy IPv4 address}"
+    environment:
+      DATABASE_URL: sqlite:////data/stockwise.db
+      STOCKWISE_AUTH_ENVIRONMENT: production
+      STOCKWISE_AUTH_ALLOWED_ORIGINS: https://stockwise.slimeshustlers.com
+    volumes:
+      - stockwise_sqlite_data:/data
+    networks:
+      - stockwise_backend
+    restart: unless-stopped
+
+  web:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    depends_on:
+      - api
+    networks:
+      stockwise_backend:
+        ipv4_address: "${STOCKWISE_WEB_IPV4:?Set the fixed web proxy IPv4 address}"
+      stockwise_edge: {}
+    restart: unless-stopped
+
+  cloudflared:
+    image: cloudflare/cloudflared:2026.12.0
+    command:
+      - tunnel
+      - --no-autoupdate
+      - run
+      - --token-file
+      - /run/secrets/stockwise_tunnel_token
+    depends_on:
+      - web
+    networks:
+      - stockwise_edge
+    secrets:
+      - stockwise_tunnel_token
+    restart: unless-stopped
+
+networks:
+  stockwise_backend:
+    name: stockwise_ai_backend_v1
+    internal: true
+    ipam:
+      config:
+        - subnet: "${STOCKWISE_BACKEND_SUBNET:?Set a non-overlapping StockWise backend subnet}"
+  stockwise_edge:
+    name: stockwise_ai_edge_v1
+
+volumes:
+  stockwise_sqlite_data:
+    name: stockwise_ai_sqlite_data_v1
+
+secrets:
+  stockwise_tunnel_token:
+    file: "${STOCKWISE_TUNNEL_TOKEN_FILE:?Set an absolute token-file path outside the repository}"
