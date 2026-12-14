@@ -785,6 +785,10 @@ def upgrade_database_safely(
         raise MigrationSafetyError("Explicit confirm_upgrade=True is required.")
     destination = Path(database_path).resolve()
     existed = destination.exists()
+
+    if existed:
+        _assert_no_sqlite_sidecars(destination)
+
     original_digest = _file_digest(destination) if existed else None
     backup: Path | None = None
     if existed:

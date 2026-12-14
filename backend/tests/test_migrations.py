@@ -1647,6 +1647,37 @@ def test_backup_is_integrity_checked_and_never_overwritten(tmp_path):
     with pytest.raises(BackupError, match="refusing to overwrite"):
         create_verified_backup(database, backup)
     assert digest(backup) == original_backup_digest
+    
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
+def test_upgrade_refuses_existing_database_with_sqlite_sidecars(tmp_path, suffix):
+    database = tmp_path / "source" / "versioned.db"
+    upgrade_database_safely(database, confirm_upgrade=True)
+
+    assert_isolated(database)
+    before = digest(database)
+    sidecar = Path(f"{database}{suffix}")
+    sidecar.write_bytes(b"simulated SQLite sidecar")
+
+    backup = tmp_path / "backups" / "should-not-exist.db"
+    migration_called = False
+
+    def unexpected_migration(_staged_path: Path, _revision: str) -> None:
+        nonlocal migration_called
+        migration_called = True
+
+    with pytest.raises(MigrationSafetyError, match="sidecar"):
+        upgrade_database_safely(
+            database,
+            backup_path=backup,
+            confirm_upgrade=True,
+            upgrade_runner=unexpected_migration,
+        )
+
+    assert digest(database) == before
+    assert sidecar.exists()
+    assert not backup.exists()
+    assert not migration_called
+    assert not list(database.parent.glob(".*.stockwise-stage-*.db"))
 
 
 def test_failed_staged_migration_preserves_original_and_verified_backup(tmp_path):
